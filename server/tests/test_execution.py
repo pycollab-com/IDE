@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import uuid
@@ -6,8 +7,8 @@ from fastapi.testclient import TestClient
 
 os.environ["DATABASE_URL"] = f"sqlite:////tmp/test_execution_{uuid.uuid4().hex}.db"
 
-import server.main as main_module  # noqa: E402
 from server.main import app  # noqa: E402
+import server.rate_limit as rate_limit_module  # noqa: E402
 from server.database import Base, engine  # noqa: E402
 
 
@@ -50,27 +51,6 @@ def test_runtime_config_endpoint_defaults(monkeypatch):
     assert payload["pyodide_base_url"] == "https://cdn.jsdelivr.net/pyodide/v0.29.3/full/"
     assert payload["allowed_packages"] == []
     assert payload["max_run_seconds"] == 0
-
-
-def test_legacy_run_endpoint_returns_410():
-    client = TestClient(app)
-    res = client.post("/projects/1/run", json={"file_id": 1, "stdin": ""})
-    client.close()
-
-    assert res.status_code == 410
-    assert res.json()["detail"] == "Server runner removed. Refresh to use browser runtime."
-
-
-def test_legacy_compiler_ws_tombstone_no_execution():
-    client = TestClient(app)
-    with client.websocket_connect("/ws/compiler/1") as ws:
-        first = ws.receive_json()
-        second = ws.receive_json()
-    client.close()
-
-    assert first["type"] == "stderr"
-    assert "Server compiler removed" in first["data"]
-    assert second == {"type": "status", "state": "stopped"}
 
 
 def test_coop_coep_headers_present_by_default(monkeypatch):
@@ -241,8 +221,8 @@ def test_project_permissions_are_server_derived_for_owner_collaborator_and_viewe
 
 
 def test_collaborator_can_edit_and_share_but_cannot_delete_project(monkeypatch):
-    main_module._clear_rate_limit_buckets()
-    monkeypatch.setattr(main_module, "JOIN_CODE_RATE_LIMIT_PER_MINUTE", 100000)
+    rate_limit_module._clear_rate_limit_buckets()
+    monkeypatch.setattr(rate_limit_module, "JOIN_CODE_RATE_LIMIT_PER_MINUTE", 100000)
     client = TestClient(app)
     owner_headers, _ = _register_user(client)
     collaborator_headers, _ = _register_user(client)
@@ -280,12 +260,12 @@ def test_collaborator_can_edit_and_share_but_cannot_delete_project(monkeypatch):
     owner_delete_res = client.delete(f"/projects/{project_id}", headers=owner_headers)
     assert owner_delete_res.status_code == 200
     client.close()
-    main_module._clear_rate_limit_buckets()
+    rate_limit_module._clear_rate_limit_buckets()
 
 
 def test_join_code_attempts_are_rate_limited(monkeypatch):
-    main_module._clear_rate_limit_buckets()
-    monkeypatch.setattr(main_module, "JOIN_CODE_RATE_LIMIT_PER_MINUTE", 2)
+    rate_limit_module._clear_rate_limit_buckets()
+    monkeypatch.setattr(rate_limit_module, "JOIN_CODE_RATE_LIMIT_PER_MINUTE", 2)
     client = TestClient(app)
     headers, _ = _register_user(client)
 
@@ -299,7 +279,7 @@ def test_join_code_attempts_are_rate_limited(monkeypatch):
     assert third.json()["detail"] == "Rate limit exceeded"
 
     client.close()
-    main_module._clear_rate_limit_buckets()
+    rate_limit_module._clear_rate_limit_buckets()
 
 
 def test_project_public_id_is_generated_and_resolves_project_route():
@@ -323,7 +303,7 @@ def test_project_public_id_is_generated_and_resolves_project_route():
     client.close()
 
 
-def test_public_normal_share_access_does_not_promote_viewer_to_collaborator():
+def test_share_code_grants_edit_access_on_public_normal_project():
     client = TestClient(app)
     owner_headers, _ = _register_user(client)
     viewer_headers, viewer = _register_user(client)
@@ -343,7 +323,8 @@ def test_public_normal_share_access_does_not_promote_viewer_to_collaborator():
     access_res = client.post(f"/projects/access/{token}", headers=viewer_headers)
     assert access_res.status_code == 200
     collaborator_ids = {c["user_id"] for c in access_res.json().get("collaborators", [])}
-    assert viewer["id"] not in collaborator_ids
+    assert viewer["id"] in collaborator_ids
+    assert access_res.json()["permissions"]["can_edit"] is True
     client.close()
 
 
@@ -453,6 +434,36 @@ def test_pybricks_project_type_is_persisted_and_gets_pybricks_starter():
     duplicate_res = client.post(f"/projects/{project['id']}/duplicate", headers=owner_headers)
     assert duplicate_res.status_code == 200
     assert duplicate_res.json()["project_type"] == "pybricks"
+
+    client.close()
+
+
+def test_spike_project_type_is_persisted_and_gets_spike_3_starter():
+    client = TestClient(app)
+    owner_headers, _ = _register_user(client)
+
+    create_project_res = client.post(
+        "/projects",
+        json={"name": "SPIKE Code", "project_type": "spike", "description": "prime", "is_public": False},
+        headers=owner_headers,
+    )
+    assert create_project_res.status_code == 200
+    project = create_project_res.json()
+
+    assert project["project_type"] == "spike"
+    assert project["editor_mode"] == "blocks"
+    assert project["files"]
+    starter = project["files"][0]["content"]
+    assert "import motor_pair" in starter
+    assert "from hub import light, port" in starter
+    assert "from spike import" not in starter
+    assert "pybricks" not in starter.lower()
+
+    duplicate_res = client.post(f"/projects/{project['id']}/duplicate", headers=owner_headers)
+    assert duplicate_res.status_code == 200
+    duplicated = duplicate_res.json()
+    assert duplicated["project_type"] == "spike"
+    assert duplicated["editor_mode"] == "blocks"
 
     client.close()
 

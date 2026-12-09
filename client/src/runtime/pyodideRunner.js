@@ -52,8 +52,8 @@ export class PyodideRunner {
     this.currentRunId = null;
     this.disposed = false;
     this.waitingForStop = [];
-    this.stdinMode = "message";
     this.stdinRing = null;
+    this.interruptBuffer = null;
     this.runWatchdog = null;
     this.forceRestarting = false;
   }
@@ -87,7 +87,7 @@ export class PyodideRunner {
     this.runWatchdog = globalThis.setTimeout(() => {
       if (!this.running) return;
       this._emit("onStderr", `[compiler] Execution timed out after ${timeoutSeconds} seconds.\n`);
-      this._restartAfterForceStop({ emitTerminationMessage: true }).catch((err) => {
+      this.stop().catch((err) => {
         this._emit("onError", normalizeText(err?.message, "Failed to recover runtime after timeout."));
       });
     }, timeoutSeconds * 1000);
@@ -110,7 +110,7 @@ export class PyodideRunner {
 
     if (type === "RUNTIME_READY") {
       this.workerReady = true;
-      this._emit("onReady", { stdinMode: this.stdinMode });
+      this._emit("onReady");
       return;
     }
 
@@ -191,23 +191,16 @@ export class PyodideRunner {
       this.worker?.addEventListener("message", handleMessage);
     });
 
-    const bootMessage = {
+    this.interruptBuffer = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    this.worker.postMessage({
       type: "BOOT",
-      config: {
-        ...this.runtimeConfig,
-        stdin_mode: this.stdinMode,
-      },
-    };
-
-    if (this.stdinMode === "shared" && this.stdinRing) {
-      bootMessage.buffers = {
-        interrupt: new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+      config: this.runtimeConfig,
+      buffers: {
+        interrupt: this.interruptBuffer.buffer,
         stdinControl: this.stdinRing.controlBuffer,
         stdinData: this.stdinRing.dataBuffer,
-      };
-    }
-
-    this.worker.postMessage(bootMessage);
+      },
+    });
     await readyPromise;
   }
 
@@ -224,7 +217,6 @@ export class PyodideRunner {
       if (!this._supportsSharedStdin()) {
         throw new Error("Browser runtime requires cross-origin isolation (COOP/COEP).");
       }
-      this.stdinMode = "shared";
       this.stdinRing = createStdinRingBuffer();
       await this._bootWorker();
     })();
@@ -250,9 +242,7 @@ export class PyodideRunner {
       throw new Error("A run is already in progress.");
     }
 
-    if (this.stdinMode === "shared" && this.stdinRing) {
-      resetStdinRingBuffer(this.stdinRing);
-    }
+    resetStdinRingBuffer(this.stdinRing);
     this.currentRunId = makeRunId();
     this.worker.postMessage({
       type: "RUN",
@@ -266,15 +256,7 @@ export class PyodideRunner {
     if (!this.running || !this.worker) {
       return false;
     }
-    if (this.stdinMode === "shared" && this.stdinRing) {
-      return writeStdinRingBuffer(this.stdinRing, data);
-    }
-    this.worker.postMessage({
-      type: "STDIN",
-      data: String(data || ""),
-      runId: this.currentRunId,
-    });
-    return true;
+    return writeStdinRingBuffer(this.stdinRing, data);
   }
 
   _waitForStopped() {
@@ -296,11 +278,9 @@ export class PyodideRunner {
       }
       this.running = false;
       this.currentRunId = null;
-      if (this.stdinMode === "shared" && this.stdinRing) {
-        // Allocate a fresh ring for restarted workers so any stale writes from
-        // the terminated worker cannot flip CLOSED on the new runtime.
-        this.stdinRing = createStdinRingBuffer(this.stdinRing.size);
-      }
+      // Allocate a fresh ring for restarted workers so any stale writes from
+      // the terminated worker cannot flip CLOSED on the new runtime.
+      this.stdinRing = createStdinRingBuffer(this.stdinRing.size);
       await this._bootWorker();
       this._emit("onStatus", { state: "stopped" });
     } finally {
@@ -313,10 +293,10 @@ export class PyodideRunner {
       return;
     }
 
-    this.worker.postMessage({
-      type: "STOP",
-      runId: this.currentRunId,
-    });
+    // Raise KeyboardInterrupt in the running program (2 = SIGINT) and unblock
+    // any pending input(); the worker can't read messages while Python runs.
+    Atomics.store(this.interruptBuffer, 0, 2);
+    closeStdinRingBuffer(this.stdinRing);
 
     const stopped = this._waitForStopped();
     const timeout = new Promise((resolve) => {
@@ -337,11 +317,6 @@ export class PyodideRunner {
       closeStdinRingBuffer(this.stdinRing);
     }
     if (this.worker) {
-      try {
-        this.worker.postMessage({ type: "DISPOSE" });
-      } catch (err) {
-        // Ignore teardown send failures on terminated workers.
-      }
       this.worker.terminate();
       this.worker = null;
     }

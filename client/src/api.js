@@ -37,8 +37,11 @@ const HOSTED_WEB_BASE = normalizeBase(
     import.meta.env.VITE_API_BASE ||
     "https://pycollab.com",
 );
+// The packaged app is served from the local service, so its own origin is never the hosted API.
 const HOSTED_API_BASE = normalizeBase(
-  import.meta.env.VITE_HOSTED_API_BASE || import.meta.env.VITE_API_BASE || resolveDefaultApiBase(),
+  import.meta.env.VITE_HOSTED_API_BASE ||
+    import.meta.env.VITE_API_BASE ||
+    (IS_DESKTOP_RUNTIME ? HOSTED_WEB_BASE : resolveDefaultApiBase()),
 );
 const DESKTOP_HOSTED_PROXY_BASE =
   IS_DESKTOP_RUNTIME && LOCAL_API_BASE ? `${LOCAL_API_BASE}/ide/hosted-proxy` : HOSTED_API_BASE;
@@ -53,7 +56,7 @@ const hostedApi = axios.create({
   baseURL: DESKTOP_HOSTED_PROXY_BASE,
 });
 
-const isBannedDetail = (detail) =>
+export const isBannedDetail = (detail) =>
   typeof detail === "string" && detail.toLowerCase().includes("your account has been banned");
 
 hostedApi.interceptors.request.use((config) => {

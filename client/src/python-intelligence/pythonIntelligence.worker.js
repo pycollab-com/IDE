@@ -739,11 +739,13 @@ async function callAnalyzer(action, payload) {
 
 function buildAnalyzerPayload(message) {
   const path = normalizeProjectPath(message.path || "");
+  const parsedLine = Number.parseInt(message.line, 10);
+  const parsedColumn = Number.parseInt(message.column, 10);
   return {
     code: typeof message.code === "string" ? message.code : "",
     path: fsPathForProjectPath(path),
-    line: Number(message.line || 1),
-    column: Number(message.column || 0),
+    line: Number.isInteger(parsedLine) ? parsedLine : 1,
+    column: Number.isInteger(parsedColumn) ? parsedColumn : 0,
     extraSysPath: message.isPybricksProject && pybricksSysPath ? [pybricksSysPath] : [],
   };
 }
@@ -780,6 +782,15 @@ self.onmessage = async (event) => {
       close();
     }
   } catch (err) {
+    if (message.type === "BOOT") {
+      post("BOOT_ERROR", {
+        ok: false,
+        error: normalizeError(err),
+        info: "boot failed",
+        requestId: message.requestId,
+      });
+      return;
+    }
     post("RESPONSE", {
       requestId: message.requestId,
       ok: false,

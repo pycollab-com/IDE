@@ -1,4 +1,5 @@
 import { GOOGLE_CLIENT_ID } from "../googleConfig";
+import { isDesktopCallbackUrl } from "./desktopCallback";
 
 const DESKTOP_GOOGLE_FLOW_KEY = "desktopGoogleFlow";
 const GOOGLE_OIDC_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -13,7 +14,7 @@ export function getDesktopAuthBridge() {
   const callbackUrl = params.get("desktopCallback") || "";
   const state = params.get("desktopState") || "";
 
-  if (!callbackUrl || !state) {
+  if (!state || !isDesktopCallbackUrl(callbackUrl)) {
     return null;
   }
 
@@ -62,6 +63,9 @@ export async function completeDesktopAuth(bridge, result) {
   if (!bridge) {
     return false;
   }
+  if (!isDesktopCallbackUrl(bridge.callbackUrl)) {
+    throw new Error("This sign-in link doesn't point to the PyCollab desktop app.");
+  }
 
   try {
     const response = await fetch(bridge.callbackUrl, {
@@ -74,7 +78,7 @@ export async function completeDesktopAuth(bridge, result) {
     });
 
     if (!response.ok) {
-      throw new Error("Could not hand sign-in back to the desktop app.");
+      throw new Error("Couldn't send the login back to the desktop app.");
     }
 
     return true;
@@ -123,11 +127,11 @@ export function getDesktopGoogleFlow() {
 }
 
 export function startDesktopGoogleRedirect(mode, bridge) {
-  if (typeof window === "undefined" || !bridge) {
-    throw new Error("Desktop Google sign-in is not available.");
+  if (typeof window === "undefined" || !bridge || !isDesktopCallbackUrl(bridge.callbackUrl)) {
+    throw new Error("Logging in with Google isn't available in the desktop app right now.");
   }
   if (!GOOGLE_CLIENT_ID) {
-    throw new Error("Google sign-in is not configured.");
+    throw new Error("Logging in with Google isn't available right now.");
   }
 
   const oauthState = createRandomString(16);

@@ -12,8 +12,8 @@ const HUB_PROFILES = {
 const DEFAULT_PROFILE = HUB_PROFILES["Prime Hub"];
 
 export const HUB_DEVICE_NAMES = {
-  1: "Medium Motor",
-  2: "Train Motor",
+  1: "DC Motor",
+  2: "DC Motor",
   5: "Touch Sensor",
   6: "Large Motor",
   7: "XL Motor",
@@ -54,6 +54,54 @@ function numberOrNull(value) {
   return Number.isFinite(number) ? number : null;
 }
 
+function portIdentity(port) {
+  if (!port || port.kind === "empty") return "empty";
+  const deviceId = Number.isFinite(port.deviceId) ? port.deviceId : "unknown";
+  return `${port.kind}:${deviceId}`;
+}
+
+// Port probes run continuously on the hub, and a single UART/probe failure must
+// not make a connected device disappear or change identity. New identities need
+// two matching frames; disconnects need three because transient empty reads are
+// more common while a device is actively being sampled.
+export function stabilizeHubPorts(previousPorts, observedPorts, pendingByPort = new Map()) {
+  const previousByPort = new Map(
+    (Array.isArray(previousPorts) ? previousPorts : []).map((port) => [port.port, port]),
+  );
+  const observed = Array.isArray(observedPorts) ? observedPorts : [];
+  const activePorts = new Set(observed.map((port) => port.port));
+
+  for (const port of pendingByPort.keys()) {
+    if (!activePorts.has(port)) pendingByPort.delete(port);
+  }
+
+  return observed.map((nextPort) => {
+    const currentPort = previousByPort.get(nextPort.port) || {
+      port: nextPort.port,
+      kind: "empty",
+      device: "",
+    };
+    const currentIdentity = portIdentity(currentPort);
+    const nextIdentity = portIdentity(nextPort);
+
+    if (currentIdentity === nextIdentity) {
+      pendingByPort.delete(nextPort.port);
+      return nextPort;
+    }
+
+    const pending = pendingByPort.get(nextPort.port);
+    const count = pending?.identity === nextIdentity ? pending.count + 1 : 1;
+    const requiredFrames = nextIdentity === "empty" ? 3 : 2;
+    if (count >= requiredFrames) {
+      pendingByPort.delete(nextPort.port);
+      return nextPort;
+    }
+
+    pendingByPort.set(nextPort.port, { identity: nextIdentity, count });
+    return currentPort;
+  });
+}
+
 export function parseHubMonitorPayload(payload, hubType) {
   const parts = String(payload || "").trim().split("|");
   const batteryVoltage = numberOrNull(parts[1]);
@@ -79,9 +127,19 @@ export function parseHubMonitorPayload(payload, hubType) {
         portsByName.set(port, {
           ...base,
           kind: "motor",
+          motorClass: "encoded",
           device: HUB_DEVICE_NAMES[deviceId] || "Motor",
           angle: numberOrNull(fields[3]),
           speed: numberOrNull(fields[4]),
+        });
+      } else if (kind === "P") {
+        portsByName.set(port, {
+          ...base,
+          kind: "motor",
+          motorClass: "dc",
+          device: "DC Motor",
+          angle: null,
+          speed: null,
         });
       } else if (kind === "C") {
         const distance = numberOrNull(fields[8]);
@@ -192,7 +250,7 @@ command_buffer = ""
 
 def command_motor(name):
     entry = devices.get(name)
-    if entry and hasattr(entry[1], "run"):
+    if entry and (hasattr(entry[1], "run") or hasattr(entry[1], "dc")):
         return entry[1]
     return None
 
@@ -212,16 +270,20 @@ def run_motor(parts):
         return
     verb = parts[2]
     if verb == "run" and len(parts) >= 4:
-        motor.run(int(parts[3]))
-    elif verb == "stop":
+        value = int(parts[3])
+        if hasattr(motor, "run"):
+            motor.run(value)
+        elif hasattr(motor, "dc"):
+            motor.dc(min(100, max(-100, value)))
+    elif verb == "stop" and hasattr(motor, "stop"):
         motor.stop()
-    elif verb == "brake":
+    elif verb == "brake" and hasattr(motor, "brake"):
         motor.brake()
-    elif verb == "hold":
+    elif verb == "hold" and hasattr(motor, "hold"):
         motor.hold()
-    elif verb == "zero":
+    elif verb == "zero" and hasattr(motor, "reset_angle"):
         motor.reset_angle(0)
-    elif verb == "angle" and len(parts) >= 5:
+    elif verb == "angle" and len(parts) >= 5 and hasattr(motor, "run_angle"):
         motor.run_angle(int(parts[3]), int(parts[4]), wait=False)
 
 def run_display(parts):
@@ -296,12 +358,13 @@ function createGenericMonitorSource(ports) {
   return `
 from pybricks.iodevices import PUPDevice
 from pybricks.parameters import Color, Icon, Port
-from pybricks.pupdevices import ColorDistanceSensor, ColorSensor, ForceSensor, Motor, UltrasonicSensor
+from pybricks.pupdevices import ColorDistanceSensor, ColorSensor, DCMotor, ForceSensor, Motor, UltrasonicSensor
 from pybricks.tools import wait
 
 ports = (${ports},)
 devices = {}
-motor_ids = (38, 46, 47, 48, 49, 65, 75, 76)
+dc_motor_ids = (1, 2)
+encoded_motor_ids = (38, 46, 47, 48, 49, 65, 75, 76)
 
 def color_name(value):
     return str(value).rsplit(".", 1)[-1]
@@ -309,7 +372,9 @@ def color_name(value):
 def connect_device(port):
     generic = PUPDevice(port)
     device_id = generic.info().get("id", 0)
-    if device_id in motor_ids:
+    if device_id in dc_motor_ids:
+        return device_id, DCMotor(port)
+    if device_id in encoded_motor_ids:
         return device_id, Motor(port)
     if device_id == 61:
         return device_id, ColorSensor(port)
@@ -321,11 +386,26 @@ def connect_device(port):
         return device_id, ForceSensor(port)
     return device_id, generic
 
+def connected_record(name, port, device_id=0):
+    try:
+        if not device_id:
+            device_id = PUPDevice(port).info().get("id", 0)
+        if device_id in dc_motor_ids:
+            return name + ",P," + str(device_id)
+        if device_id in encoded_motor_ids:
+            return name + ",M," + str(device_id) + ",,"
+        return name + ",G," + str(device_id)
+    except Exception:
+        return name + ",E"
+
 def read_device(name, port):
+    device_id = 0
     try:
         device_id, device = devices.get(name) or connect_device(port)
         devices[name] = (device_id, device)
-        if device_id in motor_ids:
+        if device_id in dc_motor_ids:
+            return name + ",P," + str(device_id)
+        if device_id in encoded_motor_ids:
             return name + ",M," + str(device_id) + "," + str(device.angle()) + "," + str(device.speed())
         if device_id in (37, 61):
             hsv = device.hsv()
@@ -338,7 +418,7 @@ def read_device(name, port):
         return name + ",G," + str(device_id)
     except Exception:
         devices.pop(name, None)
-        return name + ",E"
+        return connected_record(name, port, device_id)
 
 ${createSensorReaderSource()}
 

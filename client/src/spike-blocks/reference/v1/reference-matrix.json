@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "referenceVersion": "v1-primary-2026-08-24",
+  "captureEnvironment": {
+    "status": "incomplete",
+    "browser": "Chromium 151.0.7922.34 (Playwright Desktop Chrome profile)",
+    "operatingSystem": "Darwin host with Windows 10 Desktop Chrome user-agent profile",
+    "locale": "en-US",
+    "viewport": {
+      "width": 1440,
+      "height": 1000
+    },
+    "deviceScaleFactor": 1,
+    "capturedAt": "2026-08-24T02:46:49.846Z",
+    "officialAppBuild": null,
+    "hubOsVersion": null,
+    "firmwareVersion": null,
+    "transport": null,
+    "devices": []
+  },
+  "evidence": [
+    {
+      "id": "EVID-PRIMARY-MODE-SELECTOR",
+      "kind": "semantic",
+      "sha256": "d8c485901625426b7f7f82ebae2e81ebb24aa4e9d9736257f591ea5694e2c354",
+      "privatePath": "client/.spike-reference-artifacts/2026-08-24T02-46-49-846Z/reference-surface.json",
+      "capturedAt": "2026-08-24T02:46:49.846Z",
+      "independentlyVerified": false
+    },
+    {
+      "id": "EVID-PRIMARY-ICON-BLOCKS",
+      "kind": "semantic",
+      "sha256": "3b150a88244cec425eccc8696f7cb635a3b45eda21afc86a2c04474f1c717d61",
+      "privatePath": "client/.spike-reference-artifacts/2026-08-24T02-46-49-846Z/mode-icon-blocks.json",
+      "capturedAt": "2026-08-24T02:47:02.928Z",
+      "independentlyVerified": false
+    },
+    {
+      "id": "EVID-PRIMARY-ICON-BLOCKS-DESKTOP",
+      "kind": "screenshot",
+      "sha256": "649a655149da89536668833bc8604b9f2234d045d3515d6aa2b8a1ddee9fa5ae",
+      "privatePath": "client/.spike-reference-artifacts/2026-08-24T02-46-49-846Z/prime-icon-blocks-desktop-1440x1000.png",
+      "capturedAt": "2026-08-24T02:47:02.928Z",
+      "independentlyVerified": false
+    },
+    {
+      "id": "EVID-PRIMARY-WORD-BLOCKS",
+      "kind": "semantic",
+      "sha256": "d5016db538cd03b59659bf4cba53fcf0101054e67e2d4ead04f71a7ff643ed92",
+      "privatePath": "client/.spike-reference-artifacts/2026-08-24T02-46-49-846Z/mode-word-blocks.json",
+      "capturedAt": "2026-08-24T02:47:16.784Z",
+      "independentlyVerified": false
+    },
+    {
+      "id": "EVID-PRIMARY-WORD-BLOCKS-DESKTOP",
+      "kind": "screenshot",
+      "sha256": "273933ead4c189d685a09a4d8f6bfba7a9e707dcddd35ecb4dab4852ee79d3f6",
+      "privatePath": "client/.spike-reference-artifacts/2026-08-24T02-46-49-846Z/prime-word-blocks-desktop-1440x1000.png",
+      "capturedAt": "2026-08-24T02:47:16.784Z",
+      "independentlyVerified": false
+    },
+    {
+      "id": "EVID-PRIMARY-PYTHON",
+      "kind": "semantic",
+      "sha256": "2dc467f16b6263eaa9f7a2783f57f3333887498eb0d3bf9ef64e4af1569eb0ef",
+      "privatePath": "client/.spike-reference-artifacts/2026-08-24T02-46-49-846Z/mode-python.json",
+      "capturedAt": "2026-08-24T02:47:29.115Z",
+      "independentlyVerified": false
+    },
+    {
+      "id": "EVID-PRIMARY-PYTHON-DESKTOP",
+      "kind": "screenshot",
+      "sha256": "0cd090fa3fe99ef32f8ac89630790421fbe07f7b2eeeb93c9d67df3212c03440",
+      "privatePath": "client/.spike-reference-artifacts/2026-08-24T02-46-49-846Z/prime-python-desktop-1440x1000.png",
+      "capturedAt": "2026-08-24T02:47:29.115Z",
+      "independentlyVerified": false
+    }
+  ],
+  "modes": [
+    {
+      "id": "icon-blocks",
+      "officialLabel": "Icon blocks",
+      "order": 0,
+      "status": "observed",
+      "evidenceIds": [
+        "EVID-PRIMARY-MODE-SELECTOR",
+        "EVID-PRIMARY-ICON-BLOCKS",
+        "EVID-PRIMARY-ICON-BLOCKS-DESKTOP"
+      ],
+      "categories": []
+    },
+    {
+      "id": "word-blocks",
+      "officialLabel": "Word Blocks",
+      "order": 1,
+      "status": "observed",
+      "evidenceIds": [
+        "EVID-PRIMARY-MODE-SELECTOR",
+        "EVID-PRIMARY-WORD-BLOCKS",
+        "EVID-PRIMARY-WORD-BLOCKS-DESKTOP"
+      ],
+      "categories": []
+    },
+    {
+      "id": "python",
+      "officialLabel": "Python",
+      "order": 2,
+      "status": "observed",
+      "evidenceIds": [
+        "EVID-PRIMARY-MODE-SELECTOR",
+        "EVID-PRIMARY-PYTHON",
+        "EVID-PRIMARY-PYTHON-DESKTOP"
+      ],
+      "categories": []
+    }
+  ],
+  "deviations": [
+    {
+      "id": "DEV-REFERENCE-001",
+      "scope": "official application build, Hub OS, firmware, transport, and connected-device reference matrix",
+      "status": "open",
+      "reason": "The official web application did not expose a build identifier in the captured semantic surface, and no physical Hub was connected during this browser-only capture. Exact runtime-parity claims are not permitted until these values are frozen and qualified.",
+      "evidenceIds": [
+        "EVID-PRIMARY-MODE-SELECTOR"
+      ]
+    },
+    {
+      "id": "DEV-REFERENCE-002",
+      "scope": "category, extension, block, field, shadow, mutator, context-menu, geometry, interaction, and runtime-semantic matrix",
+      "status": "open",
+      "reason": "The primary capture proves that Icon blocks, Word Blocks, and Python are exposed and records their initial responsive surfaces. Exhaustive per-category and per-block measurements and interaction experiments are not complete, so no unmeasured parity row is fabricated.",
+      "evidenceIds": [
+        "EVID-PRIMARY-ICON-BLOCKS",
+        "EVID-PRIMARY-WORD-BLOCKS",
+        "EVID-PRIMARY-PYTHON"
+      ]
+    },
+    {
+      "id": "DEV-REFERENCE-003",
+      "scope": "independent official-reference recapture",
+      "status": "open",
+      "reason": "The recorded evidence has not yet been independently recaptured. All three mode rows remain observed rather than verified.",
+      "evidenceIds": [
+        "EVID-PRIMARY-MODE-SELECTOR",
+        "EVID-PRIMARY-ICON-BLOCKS",
+        "EVID-PRIMARY-WORD-BLOCKS",
+        "EVID-PRIMARY-PYTHON"
+      ]
+    }
+  ]
+}

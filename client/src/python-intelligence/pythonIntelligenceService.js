@@ -2,19 +2,41 @@ function normalizeBase(value) {
   return String(value || "").replace(/\/+$/, "");
 }
 
+function resolveUrl(path, candidates, fallback) {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      return new URL(path, candidate).toString();
+    } catch {
+      // Try the next available base.
+    }
+  }
+  return fallback;
+}
+
 function resolveRuntimeConfigUrl(runtimeApiBase = "") {
-  const base =
-    normalizeBase(runtimeApiBase) ||
-    (typeof window !== "undefined" ? window.location.origin : "") ||
-    (typeof self !== "undefined" ? self.location?.href || "" : "");
-  return new URL("/runtime/pyodide-config", base).toString();
+  return resolveUrl(
+    "/runtime/pyodide-config",
+    [
+      normalizeBase(runtimeApiBase),
+      typeof window !== "undefined" ? window.location.origin : "",
+      typeof document !== "undefined" ? document.baseURI : "",
+      typeof self !== "undefined" ? self.location?.href || "" : "",
+    ],
+    "/runtime/pyodide-config",
+  );
 }
 
 function resolveAnalyzerAssetBaseUrl() {
-  const origin =
-    (typeof window !== "undefined" ? window.location.origin : "") ||
-    (typeof self !== "undefined" ? self.location?.href || "" : "");
-  return new URL("/vendor/python-intelligence/", origin).toString();
+  return resolveUrl(
+    "/vendor/python-intelligence/",
+    [
+      typeof window !== "undefined" ? window.location.origin : "",
+      typeof document !== "undefined" ? document.baseURI : "",
+      typeof self !== "undefined" ? self.location?.href || "" : "",
+    ],
+    "/vendor/python-intelligence/",
+  );
 }
 
 function cloneProjectFiles(files) {
@@ -25,6 +47,17 @@ function cloneProjectFiles(files) {
       name: file.name,
       content: typeof file.content === "string" ? file.content : "",
     }));
+}
+
+function keepActiveFileAtLastSyncedContent(nextSnapshot, previousSnapshot, activePath) {
+  if (!activePath || !previousSnapshot.length) return nextSnapshot;
+  const previousActiveFile = previousSnapshot.find((file) => file.name === activePath);
+  if (!previousActiveFile) return nextSnapshot;
+  return nextSnapshot.map((file) =>
+    file.name === activePath
+      ? { ...file, content: previousActiveFile.content }
+      : file
+  );
 }
 
 function projectSnapshotsEqual(left, right) {
@@ -63,7 +96,16 @@ export class PythonIntelligenceService {
     if (!response.ok) {
       throw new Error(`Runtime config request failed (${response.status}).`);
     }
-    return response.json();
+    const responseClone = response.clone();
+    try {
+      return await response.json();
+    } catch (error) {
+      const rawBody = await responseClone.text().catch(() => "");
+      const rawBodySuffix = rawBody ? ` Body: ${rawBody}` : "";
+      throw new Error(
+        `Runtime config request failed (${response.status}) with invalid JSON: ${error instanceof Error ? error.message : String(error)}.${rawBodySuffix}`,
+      );
+    }
   }
 
   _spawnWorker() {
@@ -108,7 +150,12 @@ export class PythonIntelligenceService {
     const runRequest = () =>
       new Promise((resolve, reject) => {
         this.pendingRequests.set(requestId, { resolve, reject });
-        this.worker.postMessage({ type, requestId, ...payload });
+        try {
+          this.worker.postMessage({ type, requestId, ...payload });
+        } catch (error) {
+          this.pendingRequests.delete(requestId);
+          reject(error);
+        }
       });
 
     const queuedRequest = this.requestChain.then(runRequest, runRequest);
@@ -140,6 +187,12 @@ export class PythonIntelligenceService {
             resolve();
             return;
           }
+          if (message.type === "BOOT_ERROR") {
+            globalThis.clearTimeout(timeoutId);
+            this.worker?.removeEventListener("message", handleReady);
+            reject(new Error(message.error || "Python intelligence worker failed to initialize."));
+            return;
+          }
           if (message.type === "RESPONSE" && !message.ok) {
             globalThis.clearTimeout(timeoutId);
             this.worker?.removeEventListener("message", handleReady);
@@ -169,10 +222,17 @@ export class PythonIntelligenceService {
     }
   }
 
-  async ensureProjectSynced({ files, isPybricksProject }) {
+  async ensureProjectSynced({ files, activePath = "", isPybricksProject }) {
     await this.init();
 
-    const nextSnapshot = cloneProjectFiles(files);
+    // The active buffer is already sent as `code` with each analyzer request.
+    // Re-syncing it through the worker as a workspace file on every keystroke
+    // duplicates large strings and repeatedly scans the project for imports.
+    const nextSnapshot = keepActiveFileAtLastSyncedContent(
+      cloneProjectFiles(files),
+      this.syncedProjectSnapshot,
+      activePath,
+    );
     const nextMode = isPybricksProject ? "pybricks" : "normal";
     if (projectSnapshotsEqual(this.syncedProjectSnapshot, nextSnapshot) && this.syncedProjectMode === nextMode) {
       return;
@@ -188,7 +248,7 @@ export class PythonIntelligenceService {
   }
 
   async complete({ files, path, code, line, column, isPybricksProject }) {
-    await this.ensureProjectSynced({ files, isPybricksProject });
+    await this.ensureProjectSynced({ files, activePath: path, isPybricksProject });
     return this._request("COMPLETE", {
       path,
       code,
@@ -199,7 +259,7 @@ export class PythonIntelligenceService {
   }
 
   async getSignatures({ files, path, code, line, column, isPybricksProject }) {
-    await this.ensureProjectSynced({ files, isPybricksProject });
+    await this.ensureProjectSynced({ files, activePath: path, isPybricksProject });
     return this._request("SIGNATURES", {
       path,
       code,
@@ -210,7 +270,7 @@ export class PythonIntelligenceService {
   }
 
   async getHover({ files, path, code, line, column, isPybricksProject }) {
-    await this.ensureProjectSynced({ files, isPybricksProject });
+    await this.ensureProjectSynced({ files, activePath: path, isPybricksProject });
     return this._request("HOVER", {
       path,
       code,

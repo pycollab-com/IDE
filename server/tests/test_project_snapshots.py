@@ -9,7 +9,14 @@ from fastapi.testclient import TestClient
 os.environ["DATABASE_URL"] = f"sqlite:////tmp/test_project_snapshots_{uuid.uuid4().hex}.db"
 
 import server.main as main_module  # noqa: E402
+import server.database as database_module  # noqa: E402
+import server.file_sync as file_sync_module  # noqa: E402
+import server.realtime as realtime_module  # noqa: E402
+import server.snapshots as snapshots_module  # noqa: E402
+from server import models  # noqa: E402
+from server import schemas  # noqa: E402
 from server.database import Base, engine  # noqa: E402
+from auth_helpers import authenticated_user  # noqa: E402
 
 app = main_module.app
 
@@ -45,11 +52,9 @@ def _project_file_by_name(project_payload: dict, name: str):
 
 
 def _clear_realtime_file_state():
-    for state in list(main_module._file_states.values()):
-        if state.persist_task and not state.persist_task.done():
-            state.persist_task.cancel()
-    main_module._file_states.clear()
-    main_module._file_locks.clear()
+    realtime_module._file_states.clear()
+    realtime_module._file_locks.clear()
+    realtime_module._block_publication_project_locks.clear()
 
 
 def test_snapshot_create_restore_and_delete_roundtrip():
@@ -109,14 +114,13 @@ def test_snapshot_create_restore_and_delete_roundtrip():
     assert create_temp.status_code == 200
     temp_file = create_temp.json()
 
-    # Simulate an in-memory edit that hasn't been persisted yet.
-    main_module._file_states[main_file["id"]] = main_module._FileSyncState(
+    # A stale process-local cache must never override synchronously persisted content.
+    realtime_module._file_states[main_file["id"]] = realtime_module._FileSyncState(
         project_id=project_id,
         content="print('main-unsaved')",
         rev=3,
         base_rev=3,
     )
-    main_module._file_locks.setdefault(main_file["id"], asyncio.Lock())
 
     restore_snapshot = client.post(
         f"/projects/{project_id}/snapshots/{snapshot_id}/restore",
@@ -141,8 +145,8 @@ def test_snapshot_create_restore_and_delete_roundtrip():
     assert restored_temp is None
     assert restored_main["content"] == "print('main-v1')"
     assert restored_helper["content"] == "print('helper-v1')"
-    assert main_module._file_states[main_file["id"]].content == "print('main-v1')"
-    assert temp_file["id"] not in main_module._file_states
+    assert realtime_module._file_states[main_file["id"]].content == "print('main-v1')"
+    assert temp_file["id"] not in realtime_module._file_states
 
     list_snapshots = client.get(f"/projects/{project_id}/snapshots", headers=owner_headers)
     assert list_snapshots.status_code == 200
@@ -157,6 +161,21 @@ def test_snapshot_create_restore_and_delete_roundtrip():
         for entry in snapshots_after_restore
         if entry["name"] == "Before restoring checkpoint: Baseline"
     )
+    snapshot_db = database_module.SessionLocal()
+    try:
+        safety_main = (
+            snapshot_db.query(models.ProjectSnapshotFile)
+            .filter(
+                models.ProjectSnapshotFile.snapshot_id
+                == safety_snapshot_id,
+                models.ProjectSnapshotFile.file_name == "main.py",
+            )
+            .one()
+        )
+        assert safety_main.content == "print('main-v1')"
+    finally:
+        snapshot_db.close()
+
     delete_safety_snapshot = client.delete(
         f"/projects/{project_id}/snapshots/{safety_snapshot_id}",
         headers=owner_headers,
@@ -333,6 +352,27 @@ def test_snapshot_export_zip_includes_only_python_files():
     )
     assert add_helper.status_code == 200
 
+    realtime_module._file_states[main_file["id"]] = realtime_module._FileSyncState(
+        project_id=project_id,
+        content="print('stale-export-cache')",
+        rev=9,
+        base_rev=9,
+    )
+    project_export = client.get(
+        f"/projects/{project_id}/export",
+        headers=owner_headers,
+    )
+    assert project_export.status_code == 200
+    project_archive = zipfile.ZipFile(io.BytesIO(project_export.content))
+    exported_main_path = next(
+        name for name in project_archive.namelist() if name.endswith("/main.py")
+    )
+    assert (
+        project_archive.read(exported_main_path).decode()
+        == "print('baseline-main')"
+    )
+    project_archive.close()
+
     create_first_snapshot = client.post(
         f"/projects/{project_id}/snapshots",
         json={"name": "Baseline"},
@@ -475,6 +515,251 @@ def test_snapshot_permissions_for_collaborator_and_viewer():
         headers=owner_headers,
     )
     assert restore_by_owner.status_code == 200
+
+    client.close()
+    _clear_realtime_file_state()
+
+
+def test_restore_preserves_newer_file_operation_committed_before_cache_sync():
+    _clear_realtime_file_state()
+    client = TestClient(app)
+    owner_headers, owner = _register_user(client)
+
+    created = client.post(
+        "/projects",
+        json={"name": "Queued Restore Edit", "description": "race", "is_public": False},
+        headers=owner_headers,
+    )
+    assert created.status_code == 200
+    project = created.json()
+    main_file = _project_file_by_name(project, "main.py")
+    assert main_file is not None
+
+    baseline_content = "print('snapshot-baseline')"
+    baseline = client.patch(
+        f"/projects/{project['id']}/files/{main_file['id']}",
+        json={"content": baseline_content},
+        headers=owner_headers,
+    )
+    assert baseline.status_code == 200
+    snapshot_response = client.post(
+        f"/projects/{project['id']}/snapshots",
+        json={"name": "Baseline"},
+        headers=owner_headers,
+    )
+    assert snapshot_response.status_code == 200
+    snapshot = snapshot_response.json()
+
+    live_content = "print('before-restore')"
+    mutated = client.patch(
+        f"/projects/{project['id']}/files/{main_file['id']}",
+        json={"content": live_content},
+        headers=owner_headers,
+    )
+    assert mutated.status_code == 200
+
+    identity_db = database_module.SessionLocal()
+    try:
+        project_row = identity_db.get(models.Project, project["id"])
+        file_row = identity_db.get(models.ProjectFile, main_file["id"])
+        project_public_id = project_row.public_id
+        file_created_at = file_row.created_at
+        live_rev = file_row.rev
+    finally:
+        identity_db.close()
+
+    state = realtime_module._FileSyncState(
+        project_id=project["id"],
+        project_public_id=project_public_id,
+        file_created_at=file_created_at,
+        content=live_content,
+        rev=live_rev,
+        base_rev=live_rev,
+    )
+    realtime_module._file_states[main_file["id"]] = state
+    emitted = []
+
+    async def run_race():
+        async def fake_emit(event, payload, room=None, skip_sid=None):
+            emitted.append((event, payload, room, skip_sid))
+
+        original_emit = realtime_module.sio.emit
+        realtime_module.sio.emit = fake_emit
+        restore_db = database_module.SessionLocal()
+        # Hold the file lock so the restore commits but queues before syncing the cache.
+        await realtime_module._file_locks.acquire(main_file["id"])
+        holding_lock = True
+        try:
+            current_user = authenticated_user(restore_db, owner["id"])
+            restore_task = asyncio.create_task(
+                snapshots_module.restore_project_snapshot(
+                    project["id"],
+                    snapshot["id"],
+                    schemas.ProjectSnapshotRestoreRequest(
+                        create_safety_snapshot=False
+                    ),
+                    current_user,
+                    restore_db,
+                )
+            )
+            await asyncio.sleep(0)
+            assert not restore_task.done()
+
+            committed_db = database_module.SessionLocal()
+            try:
+                committed_file = committed_db.get(
+                    models.ProjectFile,
+                    main_file["id"],
+                )
+                assert committed_file.content == baseline_content
+                newer_content = "print('queued-after-restore')"
+                committed_file.content = newer_content
+                committed_file.rev = live_rev + 1
+                committed_db.commit()
+            finally:
+                committed_db.close()
+
+            state.content = newer_content
+            state.ops.append(
+                realtime_module._FileOp(
+                    op_id="queued-after-restore",
+                    user_id=owner["id"],
+                    changeset=[len(live_content), [0, newer_content]],
+                )
+            )
+            state.rev = live_rev + 1
+
+            realtime_module._file_locks.release(main_file["id"])
+            holding_lock = False
+            result = await restore_task
+            assert result["status"] == "restored"
+        finally:
+            if holding_lock:
+                realtime_module._file_locks.release(main_file["id"])
+            restore_db.close()
+            realtime_module.sio.emit = original_emit
+
+    try:
+        asyncio.run(run_race())
+
+        verification_db = database_module.SessionLocal()
+        try:
+            persisted_file = verification_db.get(
+                models.ProjectFile,
+                main_file["id"],
+            )
+            assert persisted_file.content == "print('queued-after-restore')"
+        finally:
+            verification_db.close()
+
+        synchronized_state = realtime_module._file_states[main_file["id"]]
+        assert synchronized_state is state
+        assert synchronized_state.content == "print('queued-after-restore')"
+        assert synchronized_state.rev == live_rev + 1
+        assert [op.op_id for op in synchronized_state.ops] == [
+            "queued-after-restore"
+        ]
+
+        project_state_payload = next(
+            payload
+            for event, payload, _, _ in emitted
+            if event == "project_state"
+        )
+        emitted_main = next(
+            file_payload
+            for file_payload in project_state_payload["files"]
+            if file_payload["id"] == main_file["id"]
+        )
+        assert emitted_main["content"] == "print('queued-after-restore')"
+        assert emitted_main["rev"] == live_rev + 1
+    finally:
+        client.close()
+        _clear_realtime_file_state()
+
+
+def test_project_deletion_generation_fences_file_cache():
+    _clear_realtime_file_state()
+    client = TestClient(app)
+    owner_headers, _ = _register_user(client)
+
+    created = client.post(
+        "/projects",
+        json={"name": "Cache Retirement", "description": "old", "is_public": False},
+        headers=owner_headers,
+    )
+    assert created.status_code == 200
+    old_project = created.json()
+    old_file = _project_file_by_name(old_project, "main.py")
+    assert old_file is not None
+
+    identity_db = database_module.SessionLocal()
+    try:
+        old_project_row = identity_db.get(models.Project, old_project["id"])
+        old_file_row = identity_db.get(models.ProjectFile, old_file["id"])
+        old_project_public_id = old_project_row.public_id
+        old_file_created_at = old_file_row.created_at
+    finally:
+        identity_db.close()
+
+    stale_state = realtime_module._FileSyncState(
+        project_id=old_project["id"],
+        project_public_id=old_project_public_id,
+        file_created_at=old_file_created_at,
+        content=old_file["content"],
+        rev=7,
+        base_rev=7,
+        ops=[
+            realtime_module._FileOp(
+                op_id="retired-operation",
+                user_id=old_project["owner_id"],
+                changeset=[len(old_file["content"])],
+            )
+        ],
+    )
+    realtime_module._file_states[old_file["id"]] = stale_state
+
+    deleted = client.delete(
+        f"/projects/{old_project['id']}",
+        headers=owner_headers,
+    )
+    assert deleted.status_code == 200
+    assert old_file["id"] not in realtime_module._file_states
+    assert old_file["id"] not in realtime_module._file_locks
+
+    replacement = client.post(
+        "/projects",
+        json={"name": "Cache Replacement", "description": "new", "is_public": False},
+        headers=owner_headers,
+    )
+    assert replacement.status_code == 200
+    replacement_project = replacement.json()
+    replacement_file = _project_file_by_name(replacement_project, "main.py")
+    assert replacement_file is not None
+    assert replacement_project["id"] == old_project["id"]
+    assert replacement_file["id"] == old_file["id"]
+    assert replacement_file["content"] == stale_state.content
+
+    # Simulate delayed eviction from another deletion path. Equal IDs and content
+    # are insufficient to make this retired state authoritative.
+    realtime_module._file_states[replacement_file["id"]] = stale_state
+
+    state_db = database_module.SessionLocal()
+    try:
+        state = file_sync_module._ensure_file_state(
+            state_db,
+            replacement_project["id"],
+            replacement_file["id"],
+        )
+        assert state is not None
+        assert state is not stale_state
+        assert state.project_public_id == replacement_project["public_id"]
+        assert state.project_public_id != old_project_public_id
+        assert state.file_created_at != old_file_created_at
+        assert state.content == replacement_file["content"]
+        assert state.rev == 0
+        assert state.ops == []
+    finally:
+        state_db.close()
 
     client.close()
     _clear_realtime_file_state()

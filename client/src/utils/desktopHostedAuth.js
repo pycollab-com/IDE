@@ -20,18 +20,20 @@ async function waitForDesktopAuthResult(sessionId) {
       return result.payload;
     }
 
-    throw new Error(result.error || "Desktop Google sign-in failed.");
+    throw new Error(result.error || "Browser sign-in failed.");
   }
 
-  throw new Error("Desktop Google sign-in timed out.");
+  throw new Error("Browser sign-in timed out.");
 }
 
-export async function startDesktopHostedAuth(mode = "login") {
+// Google uses the hosted desktop Google page. Passkeys use the hosted login page, which
+// also hands its result back to the callback (WebAuthn can't run on the loopback origin).
+export async function startDesktopHostedAuth(mode = "login", { method = "google" } = {}) {
   const authMode = normalizeMode(mode);
   const startRes = await localApi.post("/ide/auth/google/desktop/start");
   const { session_id: sessionId, state, callback_url: callbackUrl } = startRes.data;
 
-  const authUrl = new URL("/app/desktop-google-auth", HOSTED_WEB_BASE);
+  const authUrl = new URL(method === "passkey" ? "/login" : "/app/desktop-google-auth", HOSTED_WEB_BASE);
   authUrl.searchParams.set("desktopCallback", callbackUrl);
   authUrl.searchParams.set("desktopState", state);
   authUrl.searchParams.set("mode", authMode);

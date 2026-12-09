@@ -6,8 +6,13 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test:hub": "node --test src/runtime/pybricksRunner.test.js src/runtime/pybricksLiveControl.test.js src/runtime/hubDisplayGlyphs.test.js",
+    "test:auth": "node --test src/utils/desktopCallback.test.js",
+    "test:editor": "node --test src/pages/editorInput.test.js src/collab/textDiff.test.js src/editor/codeMirrorSetup.test.js src/editor/voiceSafetyCode.test.js",
+    "test:hub": "node --test src/blockCollaborationDurability.test.js src/runtime/pybricksRunner.test.js src/runtime/pybricksLiveControl.test.js src/runtime/hubDisplayGlyphs.test.js src/runtime/spikeHostBridge.test.js src/runtime/spikeHubRunner.test.js src/runtime/spikeHubTelemetry.test.js src/runtime/spikeLiveControl.test.js src/pybricks-blocks/pybricksBlockCollaboration.test.js src/spike-blocks/spikeBlockCollaboration.test.js src/spike-blocks/spikeToolbox.test.js",
     "test:intelligence": "node --test src/python-intelligence/pythonCompletions.test.js",
+    "test:spike-reference": "node --test src/spike-blocks/reference/referenceMatrix.test.js && playwright test --config=playwright.config.js",
+    "capture:spike-reference": "SPIKE_REFERENCE_CAPTURE=1 playwright test --config=playwright.config.js --project=spike-reference",
+    "install:spike-reference-browser": "playwright install chromium",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -15,25 +20,27 @@
     "@codemirror/commands": "^6.10.0",
     "@codemirror/lang-python": "^6.2.1",
     "@codemirror/language": "^6.12.3",
+    "@codemirror/merge": "^6.12.3",
     "@pybricks/mpy-cross-v6": "^2.0.0",
     "@react-oauth/google": "^0.13.4",
     "@simplewebauthn/browser": "^13.1.0",
-    "@uiw/codemirror-theme-bbedit": "^4.25.4",
     "@uiw/codemirror-theme-dracula": "^4.25.4",
     "@uiw/react-codemirror": "^4.22.0",
     "axios": "^1.6.8",
     "blockly": "^12.5.1",
     "framer-motion": "^12.23.26",
-    "partysocket": "1.1.6",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-icons": "^5.5.0",
-    "react-router-dom": "^6.26.0",
-    "socket.io-client": "^4.7.5",
-    "three": "^0.182.0"
+    "react-router-dom": "^7.18.2",
+    "socket.io-client": "^4.7.5"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^4.3.1",
-    "vite": "^5.4.1"
+    "@playwright/test": "^1.62.1",
+    "@vitejs/plugin-react": "^6.1.0",
+    "vite": "^8.3.8"
+  },
+  "overrides": {
+    "ws": "^8.22.3"
   }
 }

@@ -1,0 +1,278 @@
+.spike-my-block-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1400;
+  display: grid;
+  place-items: center;
+  padding: 3.5vh 12px;
+  background: rgba(246, 246, 246, 0.78);
+  backdrop-filter: blur(2px);
+  pointer-events: auto;
+}
+
+.spike-my-block-composer {
+  width: min(1400px, calc(100vw - 24px));
+  min-height: min(900px, 93vh);
+  display: grid;
+  grid-template-rows: auto minmax(310px, 1fr) auto auto;
+  overflow: hidden;
+  border: 1px solid #ededed;
+  border-radius: 8px;
+  background: #fff;
+  color: #171717;
+  box-shadow: 0 22px 64px rgba(40, 45, 52, 0.12);
+  font-family: "Avenir Next", "Segoe UI", sans-serif;
+}
+
+.spike-my-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 92px;
+  padding: 22px 34px 12px 40px;
+}
+
+.spike-my-block-header h2 {
+  margin: 0;
+  color: #666;
+  font-size: 28px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.spike-my-block-close {
+  width: 54px;
+  height: 54px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: #8f8f8f;
+  cursor: pointer;
+}
+
+.spike-my-block-workbench {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 310px;
+  padding: 52px 8vw 62px;
+  overflow: hidden;
+}
+
+.spike-my-block-trash {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  width: 76px;
+  height: 52px;
+  display: grid;
+  place-items: center;
+  border: 2px dashed transparent;
+  border-radius: 8px;
+  color: #999;
+  transform: translateX(-50%);
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.spike-my-block-trash.is-active {
+  border-color: #ff536d;
+  background: #fff2f5;
+  color: #ff405f;
+}
+
+.spike-my-block-preview {
+  position: relative;
+  min-width: 148px;
+  min-height: 88px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 16px 16px 16px 24px;
+  border: 2px solid #ff3f5f;
+  border-radius: 10px 14px 14px 10px;
+  background: #ff6d83;
+  box-shadow: inset 0 -2px 0 rgba(207, 31, 65, 0.14);
+}
+
+.spike-my-block-cap {
+  position: absolute;
+  top: -2px;
+  left: 22px;
+  width: 52px;
+  height: 12px;
+  border: 2px solid #ff3f5f;
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+  background: #ff6d83;
+  transform: translateY(-10px);
+}
+
+.spike-my-block-part {
+  min-width: 58px;
+  height: 52px;
+  display: grid;
+  place-items: center;
+  cursor: grab;
+}
+
+.spike-my-block-part:active {
+  cursor: grabbing;
+}
+
+.spike-my-block-part-input {
+  width: clamp(58px, 10ch, 170px);
+  min-width: 0;
+  height: 44px;
+  box-sizing: border-box;
+  border: 3px solid #ff4262;
+  outline: 0;
+  background: #fff;
+  color: #323232;
+  text-align: center;
+  font: 600 17px/1 "Avenir Next", "Segoe UI", sans-serif;
+  letter-spacing: 0;
+}
+
+.spike-my-block-part.is-label .spike-my-block-part-input {
+  border-radius: 8px;
+}
+
+.spike-my-block-part.is-value .spike-my-block-part-input {
+  border-radius: 999px;
+}
+
+.spike-my-block-part.is-boolean {
+  min-width: 92px;
+}
+
+.spike-my-block-part.is-boolean .spike-my-block-part-input {
+  width: clamp(86px, 11ch, 180px);
+  padding-inline: 18px;
+  border-radius: 0;
+  clip-path: polygon(14px 0, calc(100% - 14px) 0, 100% 50%, calc(100% - 14px) 100%, 14px 100%, 0 50%);
+}
+
+.spike-my-block-part-input:focus {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.72), 0 0 0 6px rgba(255, 63, 95, 0.3);
+}
+
+.spike-my-block-scrollbar {
+  position: absolute;
+  right: 28%;
+  bottom: 18px;
+  left: 28%;
+  height: 12px;
+  border-radius: 999px;
+  background: #dedede;
+}
+
+.spike-my-block-scrollbar span {
+  display: block;
+  width: 42%;
+  height: 100%;
+  border-radius: inherit;
+  background: #c9c9c9;
+}
+
+.spike-my-block-tools {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 18px;
+  padding: 24px 7vw 54px;
+}
+
+.spike-my-block-tools button {
+  display: grid;
+  justify-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: #111;
+  cursor: pointer;
+}
+
+.spike-my-block-tools strong {
+  margin-top: 8px;
+  font-size: 27px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.spike-my-block-tools button > span:last-child {
+  font-size: 24px;
+  font-weight: 400;
+}
+
+.spike-my-block-tool-icon {
+  width: 96px;
+  height: 82px;
+  display: grid;
+  place-items: center;
+  border: 2px solid #ff3f5f;
+  border-radius: 8px;
+  background: #ff6d83;
+  color: #fff;
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.spike-my-block-tool-icon i {
+  display: block;
+  width: 58px;
+  height: 46px;
+  border: 2px solid #ff3f5f;
+  background: #ff7187;
+}
+
+.spike-my-block-tool-icon.is-value i {
+  border-radius: 999px;
+}
+
+.spike-my-block-tool-icon.is-boolean i {
+  width: 48px;
+  height: 48px;
+  border-radius: 6px;
+  transform: rotate(45deg);
+}
+
+.spike-my-block-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin: 0 6vw;
+  border-top: 1px solid #ddd;
+}
+
+.spike-my-block-actions button {
+  min-height: 92px;
+  border: 0;
+  background: transparent;
+  color: #087bc1;
+  font-size: 25px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.spike-my-block-actions button + button {
+  border-left: 1px solid #e5e5e5;
+}
+
+.spike-my-block-actions button:disabled {
+  color: #a7b7c1;
+  cursor: default;
+}
+
+@media (max-width: 720px) {
+  .spike-my-block-overlay { padding: 0; }
+  .spike-my-block-composer { width: 100vw; min-height: 100vh; border: 0; border-radius: 0; }
+  .spike-my-block-header { min-height: 70px; padding: 12px 16px; }
+  .spike-my-block-header h2 { font-size: 22px; }
+  .spike-my-block-workbench { padding-inline: 24px; }
+  .spike-my-block-tools { gap: 4px; padding: 18px 6px 28px; }
+  .spike-my-block-tool-icon { width: 72px; height: 64px; }
+  .spike-my-block-tools strong { font-size: 17px; }
+  .spike-my-block-tools button > span:last-child { font-size: 15px; }
+  .spike-my-block-actions { margin: 0 12px; }
+}

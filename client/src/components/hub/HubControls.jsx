@@ -25,6 +25,7 @@ export default function HubControls({ hub, onAction }) {
   const [confirmShutdown, setConfirmShutdown] = useState(false);
 
   const hasSpeaker = SPEAKER_HUBS.has(hub?.hubType);
+  const isSpikeRuntime = hub?.runtimeFamily === "spike";
 
   const pickColor = (name) => onAction(blink ? `light blink ${name}` : `light ${name}`);
 
@@ -63,23 +64,25 @@ export default function HubControls({ hub, onAction }) {
             <FiX size={11} />
           </button>
         </div>
-        <div className="hub-control-slider">
-          <span
-            className="hub-light-preview"
-            style={{ background: `hsl(${hue}, 90%, 50%)` }}
-            title="Custom color preview"
-          />
-          <input
-            type="range"
-            min="0"
-            max="359"
-            value={hue}
-            onChange={(event) => setHue(Number(event.target.value))}
-            onPointerUp={() => onAction(`light hsv ${hue} 100 100`)}
-            onKeyUp={() => onAction(`light hsv ${hue} 100 100`)}
-          />
-          <span className="hub-control-value">{hue}°</span>
-        </div>
+        {!isSpikeRuntime && (
+          <div className="hub-control-slider">
+            <span
+              className="hub-light-preview"
+              style={{ background: `hsl(${hue}, 90%, 50%)` }}
+              title="Custom color preview"
+            />
+            <input
+              type="range"
+              min="0"
+              max="359"
+              value={hue}
+              onChange={(event) => setHue(Number(event.target.value))}
+              onPointerUp={() => onAction(`light hsv ${hue} 100 100`)}
+              onKeyUp={() => onAction(`light hsv ${hue} 100 100`)}
+            />
+            <span className="hub-control-value">{hue}°</span>
+          </div>
+        )}
       </section>
 
       {hasSpeaker && (
@@ -123,16 +126,18 @@ export default function HubControls({ hub, onAction }) {
         </section>
       )}
 
-      <section className="hub-control-section">
-        <span className="hub-control-title">System</span>
-        <button
-          type="button"
-          className={`hub-action-btn danger ${confirmShutdown ? "confirm" : ""}`}
-          onClick={handleShutdown}
-        >
-          <FiPower size={12} /> {confirmShutdown ? "Tap to confirm shutdown" : "Shut down hub"}
-        </button>
-      </section>
+      {!isSpikeRuntime && (
+        <section className="hub-control-section">
+          <span className="hub-control-title">System</span>
+          <button
+            type="button"
+            className={`hub-action-btn danger ${confirmShutdown ? "confirm" : ""}`}
+            onClick={handleShutdown}
+          >
+            <FiPower size={12} /> {confirmShutdown ? "Tap to confirm shutdown" : "Shut down hub"}
+          </button>
+        </section>
+      )}
     </div>
   );
 }

@@ -48,7 +48,7 @@ export default function HubInfoPanel({ hub, isRemoteGuest, remoteHostName, onAct
     setEditingName(false);
   };
 
-  const realName = hub?.deviceName || hub?.hubType || "Pybricks Hub";
+  const realName = hub?.deviceName || hub?.hubType || "Pybricks hub";
   const displayName = nickname || realName;
   const percent = hub?.batteryPercent;
   const voltage = Number.isFinite(hub?.batteryVoltage) ? hub.batteryVoltage / 1000 : null;
@@ -73,10 +73,10 @@ export default function HubInfoPanel({ hub, isRemoteGuest, remoteHostName, onAct
                   if (event.key === "Escape") setEditingName(false);
                 }}
               />
-              <button type="button" className="hub-panel-name-btn" onClick={commitName} title="Save name">
+              <button type="button" className="hub-panel-name-btn" onClick={commitName} aria-label="Save name" title="Save name">
                 <FiCheck size={14} />
               </button>
-              <button type="button" className="hub-panel-name-btn" onClick={() => setEditingName(false)} title="Cancel">
+              <button type="button" className="hub-panel-name-btn" onClick={() => setEditingName(false)} aria-label="Cancel" title="Cancel">
                 <FiX size={14} />
               </button>
             </div>
@@ -118,6 +118,9 @@ export default function HubInfoPanel({ hub, isRemoteGuest, remoteHostName, onAct
           {hub?.firmwareVersion ? <span className="hub-chip">fw {hub.firmwareVersion}</span> : null}
           {hub?.transportLabel || hub?.transport ? (
             <span className="hub-chip">{hub.transportLabel || hub.transport}</span>
+          ) : null}
+          {!hub?.telemetryAvailable && hub?.telemetryUpdatedAt ? (
+            <span className="hub-chip">Readings stale</span>
           ) : null}
           <span className={`hub-chip ${hub?.hubRunning ? "running" : "idle"}`}>
             <FiZap size={11} />

@@ -1,0 +1,54 @@
+/* Same content width and gutter as the page sections, so the edges line up. */
+.lf {
+  --lf-gutter: clamp(16px, 5vw, 72px);
+  padding: 40px max(var(--lf-gutter), calc((100% - 1360px) / 2 + var(--lf-gutter))) 32px;
+  border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.lf-top {
+  display: flex;
+  justify-content: center;
+  padding-bottom: 28px;
+}
+
+.lf-social {
+  display: flex;
+  gap: 4px;
+}
+
+.lf-social a {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  font-size: 1.2rem;
+  opacity: 0.65;
+}
+
+.lf-social a:hover {
+  opacity: 1;
+}
+
+.lf-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 32px;
+  padding-top: 24px;
+  border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  font-size: 0.78rem;
+  line-height: 1.6;
+  opacity: 0.5;
+}
+
+.lf-bottom p {
+  margin: 0;
+}
+
+.lf-legal {
+  max-width: 64ch;
+}
+
+.lf-bottom a:hover {
+  text-decoration: underline;
+}

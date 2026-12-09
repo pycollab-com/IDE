@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import uuid
 import zipfile
 from pathlib import Path
@@ -110,6 +111,10 @@ def library_home() -> Path:
 
 def hosted_cache_home() -> Path:
     return app_home() / "hosted-cache"
+
+
+def hosted_cache_sync_path() -> Path:
+    return app_home() / "hosted-cache-sync.json"
 
 
 def catalog_db_path() -> Path:
@@ -225,10 +230,16 @@ def _read_json(path: Path, fallback: Any) -> Any:
 
 
 def _write_json(path: Path, payload: Any) -> None:
+    # Write beside the target and swap it in, so readers never see a half-written file.
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=False)
-        handle.write("\n")
+    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=False)
+            handle.write("\n")
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def _is_probably_pybricks(text: str) -> bool:
@@ -295,11 +306,21 @@ def _ensure_manifest(root_path: Path, project_type: Optional[str] = None, name: 
     return manifest
 
 
+def _is_local_python_path(rel_path: str) -> bool:
+    """The files a local project shows: `.py` (lowercase), outside hidden and ignored folders."""
+    parts = Path(rel_path).parts
+    return (
+        bool(parts)
+        and rel_path.endswith(PYTHON_FILE_SUFFIX)
+        and not any(part in IGNORED_WORKSPACE_PARTS or part.startswith(".") for part in parts)
+    )
+
+
 def _iter_text_project_files(root_path: Path) -> List[str]:
     discovered: List[str] = []
     for file_path in sorted(root_path.rglob(f"*{PYTHON_FILE_SUFFIX}")):
         relative_parts = file_path.relative_to(root_path).parts
-        if any(part in IGNORED_WORKSPACE_PARTS or part.startswith(".") for part in relative_parts):
+        if not _is_local_python_path(Path(*relative_parts).as_posix()):
             continue
         rel_path = Path(*relative_parts).as_posix()
         try:
@@ -597,12 +618,63 @@ def import_project(source_path: str, project_type: Optional[str] = None) -> Dict
     return _project_payload(state["project_id"], state["root_path"], state["manifest"])
 
 
-def cache_hosted_project(project_id: str, project: Dict[str, Any]) -> Dict[str, Any]:
+# Snapshot reads and access changes are read-modify-write on one JSON file per project.
+_hosted_cache_lock = threading.RLock()
+
+
+def _cache_access(payload: Dict[str, Any]) -> Dict[str, List[int]]:
+    """Which accounts may see a snapshot: listed on their hosted dashboard, or opened by them."""
+    access = payload.get("access") if isinstance(payload.get("access"), dict) else {}
+    return {
+        key: [uid for uid in access.get(key) or [] if isinstance(uid, int)]
+        for key in ("listed", "opened")
+    }
+
+
+def _can_access_cache(payload: Dict[str, Any], user_id: Optional[int]) -> bool:
+    access = _cache_access(payload)
+    return isinstance(user_id, int) and (user_id in access["listed"] or user_id in access["opened"])
+
+
+def _read_cache_payload(cache_id: str) -> Optional[Dict[str, Any]]:
+    path = _hosted_cache_path(cache_id)
+    if not path.exists():
+        return None
+    try:
+        payload = _read_json(path, {})
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _write_cache_access(cache_id: str, payload: Dict[str, Any], access: Dict[str, List[int]]) -> None:
+    if not access["listed"] and not access["opened"]:
+        # Nobody on this device can see it any more.
+        _hosted_cache_path(cache_id).unlink(missing_ok=True)
+        return
+    payload["access"] = access
+    _write_json(_hosted_cache_path(cache_id), payload)
+
+
+def _current_sync_generation(user_id: int) -> int:
+    generations = _read_json(hosted_cache_sync_path(), {}) if hosted_cache_sync_path().exists() else {}
+    return int(generations.get(str(user_id)) or 0)
+
+
+def cache_hosted_project(
+    project_id: str,
+    project: Dict[str, Any],
+    user_id: Optional[int] = None,
+    source: str = "opened",
+    generation: Optional[int] = None,
+) -> Dict[str, Any]:
     if not isinstance(project, dict):
         raise HTTPException(status_code=400, detail="Project cache payload is required")
     cache_id = str(project_id or project.get("public_id") or project.get("id") or "").strip()
     if not cache_id:
         raise HTTPException(status_code=400, detail="Hosted project id is required")
+    if not isinstance(user_id, int):
+        raise HTTPException(status_code=400, detail="Signed-in user is required")
 
     files = []
     for file_entry in project.get("files") or []:
@@ -615,22 +687,37 @@ def cache_hosted_project(project_id: str, project: Dict[str, Any]) -> Dict[str, 
             }
         )
 
-    payload = {
-        "cached_at": utc_now(),
-        "hosted_project_id": cache_id,
-        "project": {
-            "id": project.get("id"),
-            "public_id": project.get("public_id") or cache_id,
-            "name": project.get("name") or "Hosted Project",
-            "project_type": project.get("project_type") or PROJECT_TYPE_NORMAL,
-            "description": project.get("description"),
-            "owner_id": project.get("owner_id"),
-            "owner_name": project.get("owner_name"),
-            "files": files,
-            "block_documents": project.get("block_documents") or [],
-        },
-    }
-    _write_json(_hosted_cache_path(cache_id), payload)
+    with _hosted_cache_lock:
+        # A dashboard download that started before the account's latest sync may describe a list the
+        # account has since left; only the latest sync may grant `listed` access.
+        if source == "listed" and generation != _current_sync_generation(user_id):
+            return {"status": "stale", "hosted_project_id": cache_id}
+        access = _cache_access(_read_cache_payload(cache_id) or {})
+        bucket = access["listed"] if source == "listed" else access["opened"]
+        if user_id not in bucket:
+            bucket.append(user_id)
+        payload = {
+            "cached_at": utc_now(),
+            "hosted_project_id": cache_id,
+            "access": access,
+            "project": {
+                "id": project.get("id"),
+                "public_id": project.get("public_id") or cache_id,
+                "name": project.get("name") or "Hosted Project",
+                "project_type": project.get("project_type") or PROJECT_TYPE_NORMAL,
+                "description": project.get("description"),
+                "owner_id": project.get("owner_id"),
+                "owner_name": project.get("owner_name"),
+                "owner_username": project.get("owner_username"),
+                "is_public": project.get("is_public"),
+                "updated_at": project.get("updated_at"),
+                "editor_mode": project.get("editor_mode"),
+                "files": files,
+                "block_documents": project.get("block_documents") or [],
+                "entry_block_document_id": project.get("entry_block_document_id"),
+            },
+        }
+        _write_json(_hosted_cache_path(cache_id), payload)
     return {
         "status": "ok",
         "hosted_project_id": cache_id,
@@ -639,48 +726,227 @@ def cache_hosted_project(project_id: str, project: Dict[str, Any]) -> Dict[str, 
     }
 
 
-def get_hosted_project_cache(project_id: str) -> Dict[str, Any]:
-    path = _hosted_cache_path(project_id)
-    if not path.exists():
+def sync_hosted_cache_listing(user_id: int, project_ids: List[str]) -> Dict[str, Any]:
+    """Make the account's dashboard list the only `listed` access it has, as of this sync.
+
+    Returns the sync's generation; dashboard snapshot writes must carry it (see cache_hosted_project).
+    """
+    listed_ids = {str(project_id) for project_id in project_ids}
+    ensure_app_home()
+    with _hosted_cache_lock:
+        generations = _read_json(hosted_cache_sync_path(), {}) if hosted_cache_sync_path().exists() else {}
+        generation = int(generations.get(str(user_id)) or 0) + 1
+        generations[str(user_id)] = generation
+        _write_json(hosted_cache_sync_path(), generations)
+        for path in hosted_cache_home().glob("*.json"):
+            payload = _read_cache_payload(path.stem)
+            if payload is None:
+                continue
+            access = _cache_access(payload)
+            listed = path.stem in listed_ids
+            if listed == (user_id in access["listed"]):
+                continue
+            if listed:
+                access["listed"].append(user_id)
+            else:
+                access["listed"].remove(user_id)
+            _write_cache_access(path.stem, payload, access)
+    return {"status": "ok", "generation": generation}
+
+
+def list_unclaimed_hosted_caches(user_id: Optional[int] = None) -> List[str]:
+    """Ids (no contents) of snapshots saved before access tracking that this account hasn't checked yet."""
+    ensure_app_home()
+    return [
+        path.stem
+        for path in sorted(hosted_cache_home().glob("*.json"))
+        if (payload := _read_cache_payload(path.stem)) is not None
+        and "access" not in payload
+        and user_id not in (payload.get("checked_by") or [])
+    ]
+
+
+def claim_legacy_hosted_caches(user_id: int, project_ids: List[str], source: str = "listed") -> Dict[str, Any]:
+    """Give a snapshot saved before access tracking to an account: one its saved dashboard list
+    names ("listed"), or one the hosted site just confirmed it can open ("opened"). "checked"
+    records that the hosted site refused this account, so it isn't offered to it again."""
+    bucket = "opened" if source == "opened" else "listed"
+    with _hosted_cache_lock:
+        for project_id in {str(value) for value in project_ids}:
+            payload = _read_cache_payload(project_id)
+            if payload is None or "access" in payload:
+                continue
+            if source == "checked":
+                checked_by = [uid for uid in payload.get("checked_by") or [] if isinstance(uid, int)]
+                if user_id not in checked_by:
+                    payload["checked_by"] = [*checked_by, user_id]
+                    _write_json(_hosted_cache_path(project_id), payload)
+                continue
+            access = {"listed": [], "opened": []}
+            access[bucket].append(user_id)
+            _write_cache_access(project_id, payload, access)
+    return {"status": "ok"}
+
+
+def revoke_hosted_cache_access(project_id: str, user_id: int) -> Dict[str, Any]:
+    with _hosted_cache_lock:
+        payload = _read_cache_payload(project_id)
+        if payload is not None:
+            access = _cache_access(payload)
+            access["listed"] = [uid for uid in access["listed"] if uid != user_id]
+            access["opened"] = [uid for uid in access["opened"] if uid != user_id]
+            _write_cache_access(project_id, payload, access)
+    return {"status": "ok"}
+
+
+def list_hosted_caches(user_id: Optional[int]) -> List[Dict[str, Any]]:
+    """Summaries, without file contents, of the snapshots this account may see."""
+    ensure_app_home()
+    summaries = []
+    for path in sorted(hosted_cache_home().glob("*.json")):
+        payload = _read_cache_payload(path.stem)
+        if payload is None or not _can_access_cache(payload, user_id):
+            continue
+        project = {key: value for key, value in (payload.get("project") or {}).items() if key not in ("files", "block_documents")}
+        summaries.append(
+            {
+                "hosted_project_id": payload.get("hosted_project_id") or path.stem,
+                "cached_at": payload.get("cached_at"),
+                "listed": user_id in _cache_access(payload)["listed"],
+                "project": project,
+            }
+        )
+    return summaries
+
+
+def get_hosted_project_cache(project_id: str, user_id: Optional[int]) -> Dict[str, Any]:
+    payload = _read_cache_payload(project_id)
+    # Another account's snapshot looks the same as a missing one.
+    if payload is None or not _can_access_cache(payload, user_id):
         raise HTTPException(status_code=404, detail="No cached copy is available for this hosted project")
-    payload = _read_json(path, {})
     payload.setdefault("hosted_project_id", str(project_id))
     payload.setdefault("project", {})
+    payload.pop("access", None)
     return payload
 
 
-def create_local_copy_from_hosted_cache(project_id: str, name: Optional[str] = None) -> Dict[str, Any]:
-    cached = get_hosted_project_cache(project_id)
-    project = cached.get("project") or {}
-    source_name = name or f"{project.get('name') or 'Hosted Project'} Offline Copy"
-    target_root = library_home() / _safe_directory_name(source_name)
-    suffix = 2
-    while target_root.exists():
-        target_root = library_home() / f"{_safe_directory_name(source_name)}-{suffix}"
-        suffix += 1
-    target_root.mkdir(parents=True, exist_ok=True)
+def delete_hosted_project_cache(project_id: str) -> Dict[str, Any]:
+    with _hosted_cache_lock:
+        _hosted_cache_path(project_id).unlink(missing_ok=True)
+    return {"status": "ok"}
 
+
+def _plan_hosted_copy_files(project: Dict[str, Any]):
+    """Split hosted files into what a local copy can hold and what it can't, by the local project rule."""
+    copied, skipped = [], []
     for file_entry in project.get("files") or []:
-        rel_path = _validate_python_file_path(file_entry.get("name") or "")
-        target = target_root / rel_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(file_entry.get("content") or ""), encoding="utf-8")
+        file_name = str(file_entry.get("name") or "")
+        try:
+            rel_path = _validate_python_file_path(file_name)
+        except HTTPException:
+            rel_path = None
+        if rel_path is None or not _is_local_python_path(rel_path):
+            skipped.append(file_name)
+            continue
+        copied.append((rel_path, str(file_entry.get("content") or "")))
+    return copied, skipped
 
-    state = _load_project_state(
-        target_root,
-        project_type=project.get("project_type") or PROJECT_TYPE_NORMAL,
-        name=source_name,
-    )
-    origin = {
-        "kind": ORIGIN_KIND_HOSTED_CACHE,
-        "hostedProjectId": cached.get("hosted_project_id") or str(project_id),
-        "cachedAt": cached.get("cached_at"),
-        "copiedAt": utc_now(),
-    }
-    manifest = state["manifest"]
-    manifest["origin"] = origin
-    _save_manifest(state["root_path"], manifest)
-    return _project_payload(state["project_id"], state["root_path"], manifest)
+
+def hosted_cache_copy_plan(project_id: str, user_id: Optional[int]) -> Dict[str, Any]:
+    project = get_hosted_project_cache(project_id, user_id).get("project") or {}
+    return {"skipped_files": _plan_hosted_copy_files(project)[1]}
+
+
+def _copy_hosted_block_documents(root_path: Path, project: Dict[str, Any], name: str) -> None:
+    """Write the hosted block workspaces into the copy, keeping the hosted entry document."""
+    documents = [doc for doc in project.get("block_documents") or [] if isinstance(doc, dict)]
+    if not documents:
+        return
+    manifest = _ensure_manifest(root_path, project_type=PROJECT_TYPE_PYBRICKS, name=name)
+    if project.get("editor_mode") in ("blocks", "text"):
+        manifest["editorMode"] = project["editor_mode"]
+    now = utc_now()
+    entries = []
+    entry_document_id = None
+    for local_id, document in enumerate(documents, start=1):
+        file_name = f"{local_id}.json"
+        (_blocks_dir(root_path) / file_name).write_text(
+            str(document.get("workspace_json") or PYBRICKS_BLOCKS_STARTER), encoding="utf-8"
+        )
+        entries.append(
+            {
+                "id": local_id,
+                "name": str(document.get("name") or f"Blocks {local_id}"),
+                "fileName": file_name,
+                "generatedEntryModule": document.get("generated_entry_module") or "main.py",
+                "workspaceVersion": int(document.get("workspace_version") or BLOCK_WORKSPACE_VERSION),
+                "createdAt": now,
+                "updatedAt": now,
+            }
+        )
+        if document.get("id") is not None and document.get("id") == project.get("entry_block_document_id"):
+            entry_document_id = local_id
+    manifest["blockDocuments"] = entries
+    manifest["nextBlockDocumentId"] = len(entries) + 1
+    manifest["entryBlockDocument"] = manifest["entryBlockDocumentId"] = entry_document_id or 1
+    _save_manifest(root_path, manifest)
+
+
+def create_local_copy_from_hosted_cache(project_id: str, name: Optional[str] = None, user_id: Optional[int] = None) -> Dict[str, Any]:
+    cached = get_hosted_project_cache(project_id, user_id)
+    project = cached.get("project") or {}
+    # Checked before anything is written, so an unsupported type leaves no partial folder behind.
+    if (project.get("project_type") or PROJECT_TYPE_NORMAL) not in PROJECT_TYPES:
+        raise HTTPException(status_code=400, detail="This project type can't be copied for offline editing yet.")
+    project_type = _normalize_project_type(project.get("project_type"))
+    # Local projects hold Python files only; the rest is reported back (see hosted_cache_copy_plan).
+    python_files, skipped_files = _plan_hosted_copy_files(project)
+
+    source_name = name or f"{project.get('name') or 'Hosted Project'} Offline Copy"
+    ensure_app_home()
+    # mkdir without exist_ok reserves the folder, so two copies at once never share one.
+    suffix = 1
+    while True:
+        directory_name = _safe_directory_name(source_name) if suffix == 1 else f"{_safe_directory_name(source_name)}-{suffix}"
+        target_root = library_home() / directory_name
+        try:
+            target_root.mkdir()
+            break
+        except FileExistsError:
+            suffix += 1
+
+    try:
+        for rel_path, content in python_files:
+            target = target_root / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        if project_type == PROJECT_TYPE_PYBRICKS:
+            _copy_hosted_block_documents(target_root, project, source_name)
+
+        manifest = _ensure_manifest(target_root, project_type=project_type, name=source_name)
+        manifest["origin"] = {
+            "kind": ORIGIN_KIND_HOSTED_CACHE,
+            "hostedProjectId": cached.get("hosted_project_id") or str(project_id),
+            "cachedAt": cached.get("cached_at"),
+            "copiedAt": utc_now(),
+        }
+        _save_manifest(target_root, manifest)
+        # Registering in the catalog is the last step, so a copy is listed only once it is complete.
+        state = _load_project_state(
+            target_root,
+            project_type=project_type,
+            name=source_name,
+        )
+    except BaseException:
+        # The folder is this copy's alone, so a failed copy can remove it without touching others.
+        shutil.rmtree(target_root, ignore_errors=True)
+        with _catalog_connect() as conn:
+            conn.execute("DELETE FROM projects WHERE root_path = ?", (str(target_root),))
+        raise
+    payload = _project_payload(state["project_id"], state["root_path"], state["manifest"])
+    payload["skipped_files"] = skipped_files
+    return payload
 
 
 def delete_project(project_id: int) -> Dict[str, Any]:

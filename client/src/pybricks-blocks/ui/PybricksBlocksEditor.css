@@ -26,6 +26,56 @@
   background: #edf1f7;
 }
 
+.pybricks-collaboration-conflict {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  right: 14px;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 12px 14px;
+  border: 1px solid #f59e0b;
+  border-radius: 8px;
+  background: rgba(255, 251, 235, 0.98);
+  color: #78350f;
+  box-shadow: 0 8px 22px rgba(120, 53, 15, 0.16);
+}
+
+.pybricks-collaboration-conflict > div:first-child {
+  display: grid;
+  gap: 2px;
+}
+
+.pybricks-collaboration-conflict span {
+  font-size: 13px;
+}
+
+.pybricks-collaboration-conflict-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 8px;
+}
+
+.pybricks-collaboration-conflict-actions button {
+  padding: 7px 10px;
+  border: 1px solid rgba(120, 53, 15, 0.3);
+  border-radius: 6px;
+  background: #fff;
+  color: #78350f;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pybricks-collaboration-conflict-actions button:last-child {
+  background: #92400e;
+  color: #fff;
+}
+
 .pybricks-blocks-overlay {
   position: absolute;
   inset: 0;
@@ -115,6 +165,15 @@
 }
 
 @media (max-width: 1100px) {
+  .pybricks-collaboration-conflict {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .pybricks-collaboration-conflict-actions {
+    flex-wrap: wrap;
+  }
+
   .pybricks-blocks-shell.with-preview {
     grid-template-columns: minmax(0, 1fr);
   }

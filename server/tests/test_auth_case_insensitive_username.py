@@ -7,9 +7,11 @@ from fastapi.testclient import TestClient
 
 os.environ["DATABASE_URL"] = f"sqlite:////tmp/test_auth_case_insensitive_{uuid.uuid4().hex}.db"
 
-import server.main as main_module  # noqa: E402
 from server.main import app  # noqa: E402
-from server.database import Base, engine  # noqa: E402
+import server.rate_limit as rate_limit_module  # noqa: E402
+from passlib.context import CryptContext  # noqa: E402
+from server import auth, models  # noqa: E402
+from server.database import Base, SessionLocal, engine  # noqa: E402
 
 
 Base.metadata.drop_all(bind=engine)
@@ -23,7 +25,7 @@ def _reset_db():
 def test_secret_key_rejects_default_values(monkeypatch):
     monkeypatch.setenv("SECRET_KEY", "change-me")
     with pytest.raises(RuntimeError):
-        main_module.auth._load_secret_key()
+        auth._load_secret_key()
 
 
 def test_register_rejects_duplicate_username_different_case():
@@ -66,10 +68,45 @@ def test_login_accepts_username_regardless_of_case():
     client.close()
 
 
+def test_login_upgrades_legacy_pbkdf2_hash_to_argon2id():
+    _reset_db()
+    client = TestClient(app)
+    assert client.post(
+        "/auth/register",
+        json={"username": "legacy", "password": "testpass123", "display_name": "Legacy"},
+    ).status_code == 200
+    db = SessionLocal()
+    try:
+        user = db.query(models.User).filter(models.User.username == "legacy").one()
+        assert user.password_hash.startswith("$argon2id$")
+        user.password_hash = CryptContext(schemes=["pbkdf2_sha256"]).hash("testpass123")
+        db.commit()
+    finally:
+        db.close()
+
+    login = client.post("/auth/login", data={"username": "legacy", "password": "testpass123"})
+    assert login.status_code == 200
+
+    db = SessionLocal()
+    try:
+        user = db.query(models.User).filter(models.User.username == "legacy").one()
+        assert user.password_hash.startswith("$argon2id$")
+        assert auth.verify_password("testpass123", user.password_hash)
+    finally:
+        db.close()
+    client.close()
+
+
+def test_responses_carry_hsts():
+    client = TestClient(app)
+    assert client.get("/health").headers["strict-transport-security"] == "max-age=31536000"
+    client.close()
+
+
 def test_login_attempts_are_rate_limited(monkeypatch):
     _reset_db()
-    main_module._clear_rate_limit_buckets()
-    monkeypatch.setattr(main_module, "AUTH_RATE_LIMIT_PER_MINUTE", 2)
+    rate_limit_module._clear_rate_limit_buckets()
+    monkeypatch.setattr(rate_limit_module, "AUTH_RATE_LIMIT_PER_MINUTE", 2)
     client = TestClient(app)
 
     first = client.post(
@@ -91,26 +128,26 @@ def test_login_attempts_are_rate_limited(monkeypatch):
     assert third.json()["detail"] == "Rate limit exceeded"
 
     client.close()
-    main_module._clear_rate_limit_buckets()
+    rate_limit_module._clear_rate_limit_buckets()
 
 
 def test_auth_identity_rate_limit_cannot_be_reset_by_changing_ip(monkeypatch):
-    main_module._clear_rate_limit_buckets()
-    monkeypatch.setattr(main_module, "AUTH_RATE_LIMIT_PER_MINUTE", 1)
+    rate_limit_module._clear_rate_limit_buckets()
+    monkeypatch.setattr(rate_limit_module, "AUTH_RATE_LIMIT_PER_MINUTE", 1)
     first_request = SimpleNamespace(headers={}, client=SimpleNamespace(host="198.51.100.10"))
     second_request = SimpleNamespace(headers={}, client=SimpleNamespace(host="198.51.100.11"))
 
-    main_module._enforce_auth_rate_limit(first_request, "login", "TargetUser")
+    rate_limit_module._enforce_auth_rate_limit(first_request, "login", "TargetUser")
 
-    with pytest.raises(main_module.HTTPException) as exc_info:
-        main_module._enforce_auth_rate_limit(second_request, "login", "targetuser")
+    with pytest.raises(rate_limit_module.HTTPException) as exc_info:
+        rate_limit_module._enforce_auth_rate_limit(second_request, "login", "targetuser")
 
     assert exc_info.value.status_code == 429
-    main_module._clear_rate_limit_buckets()
+    rate_limit_module._clear_rate_limit_buckets()
 
 
 def test_client_host_uses_forwarded_for_from_trusted_proxy():
-    trusted_proxies = main_module._parse_trusted_proxy_networks("10.0.0.0/8")
+    trusted_proxies = rate_limit_module._parse_trusted_proxy_networks("10.0.0.0/8")
     request = SimpleNamespace(
         headers={
             "x-forwarded-for": "198.51.100.20, 10.1.2.3",
@@ -119,11 +156,11 @@ def test_client_host_uses_forwarded_for_from_trusted_proxy():
         client=SimpleNamespace(host="10.9.8.7"),
     )
 
-    assert main_module._client_host(request, trusted_proxies) == "198.51.100.20"
+    assert rate_limit_module._client_host(request, trusted_proxies) == "198.51.100.20"
 
 
 def test_client_host_ignores_forwarded_headers_from_untrusted_peer():
-    trusted_proxies = main_module._parse_trusted_proxy_networks("10.0.0.0/8")
+    trusted_proxies = rate_limit_module._parse_trusted_proxy_networks("10.0.0.0/8")
     request = SimpleNamespace(
         headers={
             "x-forwarded-for": "198.51.100.20, 10.1.2.3",
@@ -132,11 +169,11 @@ def test_client_host_ignores_forwarded_headers_from_untrusted_peer():
         client=SimpleNamespace(host="198.51.100.99"),
     )
 
-    assert main_module._client_host(request, trusted_proxies) == "198.51.100.99"
+    assert rate_limit_module._client_host(request, trusted_proxies) == "198.51.100.99"
 
 
 def test_client_host_falls_back_to_real_ip_when_forwarded_for_has_only_trusted_proxies():
-    trusted_proxies = main_module._parse_trusted_proxy_networks("10.0.0.0/8")
+    trusted_proxies = rate_limit_module._parse_trusted_proxy_networks("10.0.0.0/8")
     request = SimpleNamespace(
         headers={
             "x-forwarded-for": "10.1.2.3, 10.2.3.4",
@@ -145,50 +182,37 @@ def test_client_host_falls_back_to_real_ip_when_forwarded_for_has_only_trusted_p
         client=SimpleNamespace(host="10.9.8.7"),
     )
 
-    assert main_module._client_host(request, trusted_proxies) == "203.0.113.5"
-
-
-def test_socket_remote_addr_uses_same_trusted_proxy_resolution(monkeypatch):
-    trusted_proxies = main_module._parse_trusted_proxy_networks("10.0.0.0/8")
-    monkeypatch.setattr(main_module, "TRUSTED_PROXY_NETWORKS", trusted_proxies)
-
-    remote_addr = main_module._socket_remote_addr(
-        {
-            "REMOTE_ADDR": "10.9.8.7",
-            "HTTP_X_FORWARDED_FOR": "198.51.100.20, 10.1.2.3",
-            "HTTP_X_REAL_IP": "203.0.113.5",
-        }
-    )
-
-    assert remote_addr == "198.51.100.20"
+    assert rate_limit_module._client_host(request, trusted_proxies) == "203.0.113.5"
 
 
 def test_rate_limit_buckets_evict_stale_entries(monkeypatch):
-    main_module._clear_rate_limit_buckets()
-    monkeypatch.setattr(main_module, "RATE_LIMIT_BUCKET_TTL_SECONDS", 10.0)
+    rate_limit_module._clear_rate_limit_buckets()
+    monkeypatch.setattr(rate_limit_module, "RATE_LIMIT_BUCKET_TTL_SECONDS", 10.0)
 
-    assert main_module._rate_limit_allowed("stale-key", 1, now=0.0) is True
-    assert "stale-key" in main_module._RATE_LIMIT_BUCKETS
-    assert main_module._rate_limit_allowed("fresh-key", 1, now=11.0) is True
+    assert rate_limit_module._rate_limit_allowed("stale-key", 1, now=0.0) is True
+    assert "stale-key" in rate_limit_module._RATE_LIMIT_BUCKETS
+    assert rate_limit_module._rate_limit_allowed("fresh-key", 1, now=11.0) is True
 
-    assert "stale-key" not in main_module._RATE_LIMIT_BUCKETS
-    assert "fresh-key" in main_module._RATE_LIMIT_BUCKETS
-    main_module._clear_rate_limit_buckets()
+    assert "stale-key" not in rate_limit_module._RATE_LIMIT_BUCKETS
+    assert "fresh-key" in rate_limit_module._RATE_LIMIT_BUCKETS
+    rate_limit_module._clear_rate_limit_buckets()
 
 
-def test_rate_limit_buckets_enforce_max_size(monkeypatch):
-    main_module._clear_rate_limit_buckets()
-    monkeypatch.setattr(main_module, "RATE_LIMIT_BUCKET_TTL_SECONDS", 100.0)
-    monkeypatch.setattr(main_module, "RATE_LIMIT_MAX_BUCKETS", 2)
+def test_rate_limit_buckets_enforce_max_size_without_forgetting_active_clients(monkeypatch):
+    rate_limit_module._clear_rate_limit_buckets()
+    monkeypatch.setattr(rate_limit_module, "RATE_LIMIT_BUCKET_TTL_SECONDS", 100.0)
+    monkeypatch.setattr(rate_limit_module, "RATE_LIMIT_MAX_BUCKETS", 2)
 
-    assert main_module._rate_limit_allowed("oldest-key", 1, now=0.0) is True
-    assert main_module._rate_limit_allowed("middle-key", 1, now=1.0) is True
-    assert main_module._rate_limit_allowed("newest-key", 1, now=2.0) is True
+    assert rate_limit_module._rate_limit_allowed("oldest-key", 1, now=0.0) is True
+    assert rate_limit_module._rate_limit_allowed("middle-key", 1, now=1.0) is True
+    # Both clients are still inside their window: a flood of new keys can't
+    # push them out and reset their limits, so the new key is refused.
+    assert rate_limit_module._rate_limit_allowed("newest-key", 1, now=2.0) is False
 
-    assert len(main_module._RATE_LIMIT_BUCKETS) == 2
-    assert "oldest-key" not in main_module._RATE_LIMIT_BUCKETS
-    assert "newest-key" in main_module._RATE_LIMIT_BUCKETS
-    main_module._clear_rate_limit_buckets()
+    # Once the oldest client's window has passed, it makes room.
+    assert rate_limit_module._rate_limit_allowed("newest-key", 1, now=62.0) is True
+    assert list(rate_limit_module._RATE_LIMIT_BUCKETS) == ["middle-key", "newest-key"]
+    rate_limit_module._clear_rate_limit_buckets()
 
 
 def test_register_normalizes_username_to_lowercase():

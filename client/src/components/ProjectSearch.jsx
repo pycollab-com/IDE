@@ -152,7 +152,7 @@ export default function ProjectSearch({ open, files, currentFileId, onClose, onS
               ref={inputRef}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search code, names, strings..."
+              placeholder="Search all files…"
               aria-label="Search project files"
             />
             <button

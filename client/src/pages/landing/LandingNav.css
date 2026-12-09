@@ -1,0 +1,49 @@
+.ln {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 32px;
+  padding: 18px clamp(16px, 5vw, 64px);
+}
+
+/* The PyCollab logo: the system sans in the brand gradient. */
+.ln-logo {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  background: linear-gradient(120deg, var(--accent), var(--primary), var(--secondary));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.ln-login {
+  opacity: 0.7;
+  transition: opacity 0.15s ease;
+}
+
+.ln-login:hover {
+  opacity: 1;
+}
+
+.ln-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  font-size: 0.92rem;
+}
+
+.ln-cta {
+  padding: 9px 16px;
+  border-radius: 999px;
+  font-weight: 650;
+}
+
+@media (max-width: 420px) {
+  .ln-login {
+    display: none;
+  }
+}

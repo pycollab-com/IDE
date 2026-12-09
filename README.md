@@ -5,7 +5,7 @@ PyCollab IDE is the desktop app for PyCollab. It should feel like the web app, w
 The desktop-specific responsibility is competition-safe offline access:
 
 - Online hosted projects behave like PyCollab Web.
-- Hosted projects opened online are cached locally for later access.
+- Hosted projects listed on the dashboard or opened while online are cached locally for later access.
 - Cached hosted projects are read-only when the app cannot reach PyCollab services.
 - Editing offline requires creating an explicit local copy.
 - Local copies are separate projects stored on the device and do not auto-sync back to the hosted project.
@@ -23,7 +23,7 @@ This avoids hidden conflict resolution while still letting teams access code dur
 
 ### Offline Cached Mode
 
-- Available only for hosted projects previously opened while online.
+- Available only for hosted projects whose snapshot was cached while online.
 - Shows the latest locally cached project snapshot.
 - Files are read-only.
 - Realtime collaboration, share actions, messaging, and hosted mutations are unavailable.

@@ -6,5 +6,7 @@
   <string>PyCollab IDE uses Bluetooth to discover and connect to nearby PyBricks hubs.</string>
   <key>NSBluetoothPeripheralUsageDescription</key>
   <string>PyCollab IDE uses Bluetooth to discover and connect to nearby PyBricks hubs.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>PyCollab IDE uses the microphone for voice calls with your project collaborators.</string>
 </dict>
 </plist>

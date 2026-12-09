@@ -4,14 +4,15 @@ import json
 import ssl
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request as UrlRequest, urlopen
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -40,6 +41,32 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
+
+
+def _origin_of(url: str) -> str:
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+
+
+# In development Electron loads the renderer from the Vite server and passes its URL down here.
+DEV_RENDERER_ORIGIN = _origin_of(os.environ.get("PYCOLLAB_IDE_RENDERER_URL", "").strip())
+
+
+# CORS stays open for the rest of the local service, but cached hosted projects are private source:
+# only the app's own pages (or the dev renderer) may read them, not another local or web page.
+# Browsers always send Origin on cross-origin requests; checking the Host as well stops DNS rebinding.
+@app.middleware("http")
+async def restrict_hosted_cache_to_app_pages(request, call_next):
+    if request.url.path.startswith("/ide/hosted-cache"):
+        origin = request.headers.get("origin")
+        own_origin = f"{request.url.scheme}://{request.url.netloc}"
+        allowed = origin is None or origin in (own_origin, DEV_RENDERER_ORIGIN)
+        if request.url.hostname not in LOOPBACK_HOSTS or not allowed:
+            return JSONResponse({"detail": "Cached projects are only available in PyCollab IDE"}, status_code=403)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -73,10 +100,26 @@ class ProjectImportBody(BaseModel):
 
 class HostedProjectCacheBody(BaseModel):
     project: dict
+    user_id: Optional[int] = None
+    # "listed": from the account's dashboard list; "opened": opened in the hosted editor.
+    source: str = "opened"
+    # Required for "listed": the generation returned by the account's latest /ide/hosted-cache/listing.
+    generation: Optional[int] = None
+
+
+class HostedCacheListingBody(BaseModel):
+    user_id: int
+    project_ids: List[str]
+    source: str = "listed"
+
+
+class HostedCacheUserBody(BaseModel):
+    user_id: int
 
 
 class HostedProjectCopyBody(BaseModel):
     name: Optional[str] = None
+    user_id: Optional[int] = None
 
 
 class DesktopGoogleAuthCallbackBody(BaseModel):
@@ -166,30 +209,7 @@ def ide_asset_proxy(asset_url: str):
         raise HTTPException(status_code=502, detail="Hosted asset could not be fetched") from error
 
 
-@app.api_route("/ide/hosted-proxy/{target_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
-async def ide_hosted_proxy(target_path: str, request: Request):
-    target = f"{HOSTED_API_BASE}/{target_path.lstrip('/')}"
-    if request.url.query:
-        target = f"{target}?{request.url.query}"
-
-    forwarded_headers = {
-        "User-Agent": "PyCollab IDE",
-        "Accept": request.headers.get("accept", "application/json, text/plain, */*"),
-    }
-
-    for header_name in ("authorization", "content-type", "if-match", "if-none-match", "accept-language"):
-        header_value = request.headers.get(header_name)
-        if header_value:
-            forwarded_headers[header_name] = header_value
-
-    request_body = await request.body()
-    upstream_request = UrlRequest(
-        target,
-        data=request_body or None,
-        headers=forwarded_headers,
-        method=request.method,
-    )
-
+def _forward_hosted_request(upstream_request: UrlRequest) -> Response:
     try:
         with urlopen(upstream_request, timeout=15, context=ssl._create_unverified_context()) as upstream:
             response_headers = {}
@@ -219,9 +239,37 @@ async def ide_hosted_proxy(target_path: str, request: Request):
         raise HTTPException(status_code=502, detail="Hosted service unavailable") from error
 
 
+@app.api_route("/ide/hosted-proxy/{target_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+async def ide_hosted_proxy(target_path: str, request: Request):
+    target = f"{HOSTED_API_BASE}/{target_path.lstrip('/')}"
+    if request.url.query:
+        target = f"{target}?{request.url.query}"
+
+    forwarded_headers = {
+        "User-Agent": "PyCollab IDE",
+        "Accept": request.headers.get("accept", "application/json, text/plain, */*"),
+    }
+
+    for header_name in ("authorization", "content-type", "if-match", "if-none-match", "accept-language"):
+        header_value = request.headers.get(header_name)
+        if header_value:
+            forwarded_headers[header_name] = header_value
+
+    request_body = await request.body()
+    upstream_request = UrlRequest(
+        target,
+        data=request_body or None,
+        headers=forwarded_headers,
+        method=request.method,
+    )
+
+    # urlopen blocks, so run it off the event loop; a slow hosted reply must not stall /health or local routes.
+    return await run_in_threadpool(_forward_hosted_request, upstream_request)
+
+
 @app.post("/ide/auth/login")
 def ide_hosted_login(body: HostedLoginBody):
-    payload = f"username={body.username}&password={body.password}"
+    payload = urlencode({"username": body.username, "password": body.password})
     upstream_request = UrlRequest(
         f"{HOSTED_API_BASE}/auth/login",
         data=payload.encode("utf-8"),
@@ -490,19 +538,56 @@ def ide_import_project(body: ProjectImportBody):
     return ide_store.import_project(body.source_path, body.project_type)
 
 
+# Snapshots are scoped to the signed-in account: the renderer passes its user id, and a
+# snapshot another account saved reads as missing.
+@app.get("/ide/hosted-cache")
+def ide_list_hosted_project_caches(user_id: Optional[int] = None):
+    return {"projects": ide_store.list_hosted_caches(user_id)}
+
+
+@app.post("/ide/hosted-cache/listing")
+def ide_sync_hosted_cache_listing(body: HostedCacheListingBody):
+    return ide_store.sync_hosted_cache_listing(body.user_id, body.project_ids)
+
+
+@app.post("/ide/hosted-cache/claim")
+def ide_claim_legacy_hosted_caches(body: HostedCacheListingBody):
+    return ide_store.claim_legacy_hosted_caches(body.user_id, body.project_ids, body.source)
+
+
+@app.get("/ide/hosted-cache/unclaimed")
+def ide_list_unclaimed_hosted_caches(user_id: Optional[int] = None):
+    return {"project_ids": ide_store.list_unclaimed_hosted_caches(user_id)}
+
+
 @app.post("/ide/hosted-cache/{project_id}")
 def ide_cache_hosted_project(project_id: str, body: HostedProjectCacheBody):
-    return ide_store.cache_hosted_project(project_id, body.project)
+    return ide_store.cache_hosted_project(project_id, body.project, body.user_id, body.source, body.generation)
 
 
 @app.get("/ide/hosted-cache/{project_id}")
-def ide_get_hosted_project_cache(project_id: str):
-    return ide_store.get_hosted_project_cache(project_id)
+def ide_get_hosted_project_cache(project_id: str, user_id: Optional[int] = None):
+    return ide_store.get_hosted_project_cache(project_id, user_id)
+
+
+@app.delete("/ide/hosted-cache/{project_id}")
+def ide_delete_hosted_project_cache(project_id: str):
+    return ide_store.delete_hosted_project_cache(project_id)
+
+
+@app.post("/ide/hosted-cache/{project_id}/revoke")
+def ide_revoke_hosted_cache_access(project_id: str, body: HostedCacheUserBody):
+    return ide_store.revoke_hosted_cache_access(project_id, body.user_id)
+
+
+@app.get("/ide/hosted-cache/{project_id}/copy-plan")
+def ide_hosted_cache_copy_plan(project_id: str, user_id: Optional[int] = None):
+    return ide_store.hosted_cache_copy_plan(project_id, user_id)
 
 
 @app.post("/ide/hosted-cache/{project_id}/copy")
 def ide_copy_hosted_project_cache(project_id: str, body: HostedProjectCopyBody):
-    return ide_store.create_local_copy_from_hosted_cache(project_id, body.name)
+    return ide_store.create_local_copy_from_hosted_cache(project_id, body.name, body.user_id)
 
 
 @app.post("/ide/auth/google/desktop/start")
@@ -593,6 +678,11 @@ if FRONTEND_DIST.exists():
     vendor_dir = FRONTEND_DIST / "vendor"
     if vendor_dir.is_dir():
         app.mount("/vendor", StaticFiles(directory=vendor_dir), name="vendor")
+
+    # Sprites and sounds for the Pybricks and SPIKE block editors.
+    blockly_media_dir = FRONTEND_DIST / "blockly-media"
+    if blockly_media_dir.is_dir():
+        app.mount("/blockly-media", StaticFiles(directory=blockly_media_dir), name="blockly-media")
 
     pybricks_host_html = FRONTEND_DIST / "pybricks-blocks-host.html"
     pybricks_host_js = FRONTEND_DIST / "pybricks-blocks-host.js"

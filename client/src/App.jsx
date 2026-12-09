@@ -1,11 +1,10 @@
-import { useEffect, useState } from "react";
-import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { AnimatePresence } from "framer-motion";
-import { bbedit } from "@uiw/codemirror-theme-bbedit";
+import { useEffect, useRef, useState } from "react";
+import { Navigate, Route, Routes, useLocation, useNavigate, useNavigationType, useParams } from "react-router-dom";
 import { dracula } from "@uiw/codemirror-theme-dracula";
-import api from "./api";
+import api, { isBannedDetail } from "./api";
 import { getToken, hasToken, setToken } from "./auth";
-import { clearPersistentSession, getStoredTheme, initializePersistentState, setStoredTheme } from "./persistentState";
+import { connectMessagingSocket, disconnectMessagingSocket } from "./messaging/messagingSocket";
+import { clearPersistentSession, initializePersistentState } from "./persistentState";
 import { loadStoredUser, storeUser } from "./session";
 import useServiceStatus from "./hooks/useServiceStatus";
 import OfflineBanner from "./components/OfflineBanner";
@@ -20,69 +19,76 @@ import SettingsPage from "./pages/Settings";
 import ProfilePage from "./pages/Profile";
 import ExplorePage from "./pages/Explore";
 import MessagesPage from "./pages/Messages";
-import AdminPage from "./pages/Admin";
+import AdminPage from "./pages/admin/AdminPage";
+import NotFound from "./pages/NotFound";
+import Privacy from "./pages/Privacy";
 import BannedPage from "./pages/Banned";
 import ShareJoin from "./pages/ShareJoin";
 import CachedProjectPage from "./pages/CachedProject";
+import { isProjectPublicId } from "./projects/projectPaths";
+import { DialogHost } from "./ui/dialogs";
+import { Toaster } from "./ui/toasts";
 import { getDesktopContext } from "./utils/desktopBridge";
 
-const ProtectedRoute = ({ authenticated, user, children }) => {
-  if (!authenticated) return <Navigate to="/login" replace />;
-  if (user?.is_banned) return <BannedPage user={user} />;
+const SESSION_CHECK_TIMEOUT_MS = 8000;
+
+const SessionLoading = () => (
+  <main className="session-loading" aria-live="polite" aria-busy="true">
+    <div className="spinner" aria-hidden="true" />
+    <p>Checking your login…</p>
+  </main>
+);
+
+// Deep links survive the trip through login so a shared project URL isn't lost.
+const loginPathFor = (location) => {
+  const target = `${location.pathname}${location.search}`;
+  return target === "/" ? "/login" : `/login?redirect=${encodeURIComponent(target)}`;
+};
+
+const ProtectedRoute = ({ authenticated, user, onLogout, requirePublicProjectId = false, children }) => {
+  const location = useLocation();
+  const { id } = useParams();
+  // Only real project URLs (public ids) exist; /projects/123 is a 404 like any other bad path.
+  if (requirePublicProjectId && !isProjectPublicId(id)) return <NotFound />;
+  if (!authenticated) return <Navigate to={loginPathFor(location)} replace />;
+  if (user?.is_banned) return <BannedPage user={user} onLogout={onLogout} />;
   return children;
 };
 
-const AdminRoute = ({ authenticated, user, children }) => {
-  const [status, setStatus] = useState("checking");
+// /admin looks like any other missing page to everyone but admins.
+const AdminRoute = ({ authenticated, user, onLogout, children }) => {
+  const [status, setStatus] = useState(authenticated ? "checking" : "hidden");
 
   useEffect(() => {
     let cancelled = false;
-
     if (!authenticated) {
-      setStatus("unauthorized");
+      setStatus("hidden");
       return undefined;
     }
-
     api
-      .get("/users/me")
-      .then((res) => {
-        if (cancelled) return;
-        setStatus(res.data?.is_admin ? "authorized" : "forbidden");
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setStatus("unauthorized");
-      });
-
+      .get("/users/me", { timeout: SESSION_CHECK_TIMEOUT_MS })
+      .then((res) => !cancelled && setStatus(res.data?.is_admin ? "authorized" : "hidden"))
+      .catch(() => !cancelled && setStatus("hidden"));
     return () => {
       cancelled = true;
     };
   }, [authenticated]);
 
-  if (!authenticated || status === "unauthorized") return <Navigate to="/login" replace />;
-  if (user?.is_banned) return <BannedPage user={user} />;
-  if (status === "forbidden") return <Navigate to="/" replace />;
-  if (status !== "authorized") return null;
-  return children;
+  if (status === "checking") return <SessionLoading />;
+  if (status === "hidden") return <NotFound />;
+  if (user?.is_banned) return <BannedPage user={user} onLogout={onLogout} />;
+  return <Layout user={user} onLogout={onLogout}>{children}</Layout>;
 };
 
-const ProfileRoute = ({ user, onLogout, theme, toggleTheme }) => {
+const ProfileRoute = ({ user, onLogout }) => {
   if (user?.is_banned) {
-    return <BannedPage user={user} />;
+    return <BannedPage user={user} onLogout={onLogout} />;
   }
-  if (!user) {
-    return <ProfilePage user={user} />;
-  }
-
-  return (
-    <Layout user={user} onLogout={onLogout} theme={theme} toggleTheme={toggleTheme}>
-      <ProfilePage user={user} />
-    </Layout>
-  );
+  // The profile page picks its own frame: the app shell, the public header, or a bare 404.
+  return <ProfilePage user={user} onLogout={onLogout} />;
 };
 
 export default function App() {
-  const [theme, setTheme] = useState(getStoredTheme());
   const [user, setUser] = useState(null);
   const [ready, setReady] = useState(false);
   const [storageLoaded, setStorageLoaded] = useState(false);
@@ -95,18 +101,25 @@ export default function App() {
   const serviceStatus = useServiceStatus();
   const navigate = useNavigate();
   const location = useLocation();
+  const navigationType = useNavigationType();
   const isAuthRoute = location.pathname === "/login" || location.pathname === "/register";
   const hasCompletedHostedCheck = Boolean(serviceStatus.checkedAt);
   const hostedOffline = hasCompletedHostedCheck && serviceStatus.hostedOnline === false;
+  const editorTheme = dracula;
+  const authFetchPendingRef = useRef(false);
+
+  // Client-side navigation keeps the previous page's scroll position. Start new
+  // pages at the top; back/forward (POP) and #section links keep their own.
+  useEffect(() => {
+    if (navigationType === "POP" || location.hash) return;
+    window.scrollTo(0, 0);
+  }, [location.pathname]);
 
   const setBannedUser = () => {
     const currentUser = loadStoredUser() || user;
     if (!currentUser) return;
     setUser(storeUser({ ...currentUser, is_banned: true }));
   };
-
-  const toggleTheme = () => setTheme((prev) => (prev === "dark" ? "light" : "dark"));
-  const editorTheme = theme === "dark" ? dracula : bbedit;
 
   const setUserPersisted = (nextUser, token) => {
     const nextToken = token ?? getToken();
@@ -121,17 +134,29 @@ export default function App() {
     setAuthenticated(false);
   };
 
+  // Protected routes then send the user to login with ?redirect= for the page they were on.
   const invalidateSession = () => {
     clearSessionState();
-    navigate("/login");
   };
 
   const fetchMe = async ({ preserveSessionOnNetworkFailure = false } = {}) => {
+    const requestedToken = getToken();
+
     try {
-      const res = await api.get("/users/me");
+      const res = await api.get("/users/me", { timeout: SESSION_CHECK_TIMEOUT_MS });
+      if (getToken() !== requestedToken) {
+        return null;
+      }
       setUserPersisted(res.data);
       return res.data;
     } catch (error) {
+      if (getToken() !== requestedToken) {
+        throw error;
+      }
+      if (isBannedDetail(error?.response?.data?.detail)) {
+        setBannedUser();
+        throw error;
+      }
       const statusCode = error?.response?.status;
       if (statusCode === 401 || statusCode === 403) {
         invalidateSession();
@@ -151,19 +176,11 @@ export default function App() {
   };
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    if (storageLoaded) {
-      setStoredTheme(theme);
-    }
-  }, [theme, storageLoaded]);
-
-  useEffect(() => {
     let cancelled = false;
 
     initializePersistentState()
       .then((state) => {
         if (cancelled) return;
-        setTheme(state.theme || "dark");
         setUser(state.user || null);
         setAuthenticated(Boolean(state.token));
       })
@@ -198,6 +215,12 @@ export default function App() {
       return;
     }
 
+    if (authFetchPendingRef.current) {
+      authFetchPendingRef.current = false;
+      setReady(true);
+      return;
+    }
+
     if (!hasCompletedHostedCheck) {
       return;
     }
@@ -211,6 +234,12 @@ export default function App() {
         .catch(() => {})
         .finally(() => setReady(true));
   }, [authenticated, hasCompletedHostedCheck, serviceStatus.hostedOnline, storageLoaded]);
+
+  useEffect(() => {
+    if (!user?.id || user.is_banned || !serviceStatus.hostedOnline) return undefined;
+    connectMessagingSocket();
+    return disconnectMessagingSocket;
+  }, [user?.id, user?.is_banned, serviceStatus.hostedOnline]);
 
   useEffect(() => {
     if (!hostedOffline || !authenticated) {
@@ -236,10 +265,16 @@ export default function App() {
       navigate("/", { replace: true });
     };
     window.addEventListener("pycollab:account-banned", handleBanned);
-    return () => window.removeEventListener("pycollab:account-banned", handleBanned);
+    window.addEventListener("pycollab:session-expired", invalidateSession);
+    return () => {
+      window.removeEventListener("pycollab:account-banned", handleBanned);
+      window.removeEventListener("pycollab:session-expired", invalidateSession);
+    };
   }, [navigate, user]);
 
   const handleAuth = async (payload) => {
+    // handleAuth fetches the new session itself; the boot effect re-runs on the sign-in and would repeat it.
+    authFetchPendingRef.current = !authenticated;
     setUserPersisted(payload.user, payload.access_token);
     try {
       await fetchMe({ preserveSessionOnNetworkFailure: true });
@@ -250,6 +285,7 @@ export default function App() {
     const params = new URLSearchParams(location.search);
     const redirect = params.get("redirect");
     const safeRedirect = redirect && redirect.startsWith("/") && !redirect.startsWith("//") ? redirect : "/";
+    // Fresh signups get the immersive onboarding once (flag set by Register).
     if (!redirect && localStorage.getItem("pycollab:onboardingPending") === "1") {
       localStorage.removeItem("pycollab:onboardingPending");
       navigate("/onboarding");
@@ -263,7 +299,7 @@ export default function App() {
     navigate("/login");
   };
 
-  if (!ready) return null;
+  if (!ready) return <SessionLoading />;
 
   return (
     <>
@@ -271,52 +307,56 @@ export default function App() {
       {isAuthRoute ? null : (
         <OfflineBanner hostedOnline={serviceStatus.hostedOnline} localOnline={serviceStatus.localOnline} />
       )}
-      <AnimatePresence mode="wait">
-        <Routes location={location} key={location.pathname}>
-          <Route path="/welcome" element={<Navigate to="/login" replace />} />
+      <Routes>
+          <Route path="/welcome" element={<Navigate to={authenticated ? "/" : "/login"} replace />} />
           <Route
             path="/login"
-            element={user?.is_banned ? <BannedPage user={user} /> : <LoginPage onAuth={handleAuth} theme={theme} toggleTheme={toggleTheme} />}
+            element={user?.is_banned ? <BannedPage user={user} onLogout={logout} /> : <LoginPage onAuth={handleAuth} />}
           />
           <Route
             path="/register"
-            element={user?.is_banned ? <BannedPage user={user} /> : <RegisterPage onAuth={handleAuth} theme={theme} toggleTheme={toggleTheme} />}
+            element={user?.is_banned ? <BannedPage user={user} onLogout={logout} /> : <RegisterPage onAuth={handleAuth} />}
           />
           <Route
             path="/onboarding"
-            element={<Onboarding user={user} theme={theme} toggleTheme={toggleTheme} />}
+            element={
+              <ProtectedRoute authenticated={authenticated} user={user} onLogout={logout}>
+                <Onboarding user={user} />
+              </ProtectedRoute>
+            }
           />
+          <Route path="/privacy" element={<Privacy />} />
           <Route path="/local" element={<Navigate to="/" replace />} />
           <Route
             path="/local/projects/:id"
-            element={
-              <LocalEditorPage
-                theme={theme}
-                toggleTheme={toggleTheme}
-                editorTheme={editorTheme}
-                desktopContext={desktopContext}
-              />
-            }
+            element={<LocalEditorPage editorTheme={editorTheme} desktopContext={desktopContext} />}
           />
           <Route
             path="/cached/projects/:id"
-            element={<CachedProjectPage theme={theme} toggleTheme={toggleTheme} hostedOnline={Boolean(serviceStatus.hostedOnline)} />}
+            element={
+              <ProtectedRoute authenticated={authenticated} user={user} onLogout={logout}>
+                <CachedProjectPage user={user} hostedOnline={Boolean(serviceStatus.hostedOnline)} editorTheme={editorTheme} />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/admin"
+            element={(
+              <AdminRoute authenticated={authenticated} user={user} onLogout={logout}>
+                <AdminPage user={user} />
+              </AdminRoute>
+            )}
           />
           <Route
             path="/users/:userId"
-            element={<ProfileRoute user={user} onLogout={logout} theme={theme} toggleTheme={toggleTheme} />}
+            element={<ProfileRoute user={user} onLogout={logout} />}
           />
 
+          {/* Main Layout Routes */}
           <Route
             element={
-              <ProtectedRoute authenticated={authenticated} user={user}>
-                <Layout
-                  user={user}
-                  onLogout={logout}
-                  theme={theme}
-                  toggleTheme={toggleTheme}
-                  navigationLocked={hostedOffline}
-                />
+              <ProtectedRoute authenticated={authenticated} user={user} onLogout={logout}>
+                <Layout user={user} onLogout={logout} navigationLocked={hostedOffline} />
               </ProtectedRoute>
             }
           >
@@ -329,42 +369,34 @@ export default function App() {
               element={<Dashboard user={user} hostedOnline={Boolean(serviceStatus.hostedOnline)} desktopContext={desktopContext} />}
             />
             <Route
-            path="/admin"
-            element={
-                <AdminRoute authenticated={authenticated} user={user}>
-                  <AdminPage user={user} theme={theme} toggleTheme={toggleTheme} />
-                </AdminRoute>
-              }
+              path="/settings"
+              element={<SettingsPage user={user} onLogout={logout} onUserUpdate={setUserPersisted} />}
             />
-            <Route path="/settings" element={<SettingsPage user={user} onLogout={logout} theme={theme} />} />
             <Route path="/messages" element={<MessagesPage user={user} />} />
             <Route path="/messages/:conversationId" element={<MessagesPage user={user} />} />
             <Route path="/explore" element={<ExplorePage />} />
           </Route>
 
+          {/* The editor is full-screen, outside the main layout. */}
           <Route
             path="/projects/:id"
             element={
-              <ProtectedRoute authenticated={authenticated} user={user}>
+              <ProtectedRoute authenticated={authenticated} user={user} onLogout={logout} requirePublicProjectId>
                 {serviceStatus.hostedOnline ? (
-                  <HostedEditorPage
-                    user={user}
-                    onLogout={logout}
-                    theme={theme}
-                    toggleTheme={toggleTheme}
-                    editorTheme={editorTheme}
-                  />
+                  <HostedEditorPage user={user} onLogout={logout} editorTheme={editorTheme} />
                 ) : (
-                  <CachedProjectPage theme={theme} toggleTheme={toggleTheme} hostedOnline={false} />
+                  <CachedProjectPage user={user} hostedOnline={false} editorTheme={editorTheme} />
                 )}
               </ProtectedRoute>
             }
           />
 
           <Route path="/share/:code" element={<ShareJoin user={user} />} />
-          <Route path="*" element={<Navigate to={authenticated ? "/" : "/login"} replace />} />
-        </Routes>
-      </AnimatePresence>
+          <Route path="*" element={<NotFound />} />
+      </Routes>
+      {/* After the routes so dialogs and toasts stack above page modals. */}
+      <DialogHost />
+      <Toaster />
     </>
   );
 }

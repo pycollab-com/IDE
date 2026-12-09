@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import Modal from "./Modal";
+import { confirmDialog } from "../ui/dialogs";
 import {
   FiChevronDown,
   FiChevronUp,
@@ -18,11 +19,12 @@ import {
   summarizeDiffRows,
   toSplitRows,
 } from "../utils/checkpointDiff";
+import { parseServerTime } from "../utils/relativeTime";
 
 const formatSnapshotTime = (value) => {
   if (!value) return "Unknown time";
   try {
-    return new Date(value).toLocaleString([], {
+    return parseServerTime(value).toLocaleString([], {
       year: "numeric",
       month: "short",
       day: "numeric",
@@ -88,6 +90,14 @@ export default function CheckpointInspectorModal({
   const diffScrollRef = useRef(null);
 
   const files = useMemo(() => inspection?.files || [], [inspection?.files]);
+  const blockDocuments = useMemo(
+    () => inspection?.block_documents || [],
+    [inspection?.block_documents],
+  );
+  const changedBlockDocuments = useMemo(
+    () => blockDocuments.filter((entry) => entry.status !== "unchanged"),
+    [blockDocuments],
+  );
 
   // Per-file +/- line counts, plus a project-wide total for the summary bar.
   const statsByFile = useMemo(() => {
@@ -196,22 +206,27 @@ export default function CheckpointInspectorModal({
     container.scrollTo({ top: Math.max(0, target - 12), behavior: "smooth" });
   }, []);
 
-  const handleRestoreFull = () => {
+  const handleRestoreFull = async () => {
     if (!snapshot || restoreBusy) return;
-    const confirmed = window.confirm(
-      `Restoring this checkpoint will replace the current project files with the checkpoint version. Current changes may be lost unless another checkpoint is created first.\n\nA safety checkpoint will be created automatically before restore.\n\nRestore "${snapshot.name}" now?`
-    );
+    const confirmed = await confirmDialog({
+      title: `Restore "${snapshot.name}"?`,
+      message: `Every file${blockDocuments.length ? " and block file" : ""} goes back to how it was in this checkpoint, for everyone. A checkpoint of the current state is saved first, so you can undo this.`,
+      confirmLabel: "Restore checkpoint",
+    });
     if (!confirmed) return;
     onRestoreFull?.();
   };
 
-  const handleRestoreSelection = (fileNames, entries) => {
+  const handleRestoreSelection = async (fileNames, entries) => {
     if (!fileNames.length || restoreBusy) return;
     const includesAddedFiles = entries.some((entry) => entry.status === "added");
     if (includesAddedFiles) {
-      const confirmedDeletion = window.confirm(
-        "One or more selected files were added after this checkpoint. Restoring them will delete those files from the current project. Continue?"
-      );
+      const confirmedDeletion = await confirmDialog({
+        title: "Delete files added since this checkpoint?",
+        message: "Some selected files didn't exist when this checkpoint was made. Restoring them deletes them from the project.",
+        confirmLabel: "Restore and delete",
+        danger: true,
+      });
       if (!confirmedDeletion) return;
     }
     onRestoreSelected?.(fileNames, { allowAddedFileDeletions: includesAddedFiles });
@@ -301,273 +316,274 @@ export default function CheckpointInspectorModal({
   };
 
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div
-          className="modal-overlay"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          onClick={() => !restoreBusy && onClose?.()}
-        >
-          <motion.div
-            className="ci-modal"
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 8 }}
-            transition={{ duration: 0.16 }}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <header className="ci-header">
-              <div className="ci-header-main">
-                <div className="ci-eyebrow">Checkpoint diff</div>
-                <h2 className="ci-title">{snapshot?.name || "Checkpoint"}</h2>
-                <div className="ci-meta">
-                  <span className="ci-meta-item">{snapshot?.created_by_name || "Unknown author"}</span>
-                  <span className="ci-meta-dot" />
-                  <span className="ci-meta-item">
-                    <FiClock size={12} />
-                    {formatSnapshotTime(snapshot?.created_at)}
-                  </span>
-                  <span className="ci-meta-dot" />
-                  <span className="ci-meta-item">
-                    <span className="ci-stat-add">+{totals.additions}</span>
-                    <span className="ci-stat-remove">−{totals.removals}</span>
-                    across {changedFiles.length} {changedFiles.length === 1 ? "file" : "files"}
-                  </span>
-                  {!canEdit && <span className="ci-badge-view">View only</span>}
-                </div>
-              </div>
-              <div className="ci-header-actions">
-                <button className="btn btn-ghost ci-refresh" onClick={onRefresh} disabled={loading || restoreBusy}>
-                  <FiRefreshCw size={14} className={loading ? "ci-spin" : ""} />
-                  Refresh
-                </button>
-                <button className="btn-ghost modal-close" onClick={() => onClose?.()} disabled={restoreBusy} title="Close">
-                  <FiX size={18} />
-                </button>
-              </div>
-            </header>
+    <Modal
+      open={open}
+      onClose={restoreBusy ? undefined : onClose}
+      label={`Checkpoint ${snapshot?.name || ""}`.trim()}
+      className="ci-modal"
+    >
+      <header className="ci-header">
+        <div className="ci-header-main">
+          <div className="ci-eyebrow">Changes since checkpoint</div>
+          <h2 className="ci-title">{snapshot?.name || "Checkpoint"}</h2>
+          <div className="ci-meta">
+            <span className="ci-meta-item">{snapshot?.created_by_name || "Unknown author"}</span>
+            <span className="ci-meta-dot" />
+            <span className="ci-meta-item">
+              <FiClock size={12} />
+              {formatSnapshotTime(snapshot?.created_at)}
+            </span>
+            <span className="ci-meta-dot" />
+            <span className="ci-meta-item">
+              <span className="ci-stat-add">+{totals.additions}</span>
+              <span className="ci-stat-remove">−{totals.removals}</span>
+              across {changedFiles.length} {changedFiles.length === 1 ? "file" : "files"}
+            </span>
+            {blockDocuments.length > 0 && (
+              <>
+                <span className="ci-meta-dot" />
+                <span className="ci-meta-item">
+                  {changedBlockDocuments.length} changed block{" "}
+                  {changedBlockDocuments.length === 1 ? "file" : "files"}
+                </span>
+              </>
+            )}
+            {!canEdit && <span className="ci-badge-view">View only</span>}
+          </div>
+        </div>
+        <div className="ci-header-actions">
+          <button className="btn-ghost ci-refresh" onClick={onRefresh} disabled={loading || restoreBusy}>
+            <FiRefreshCw size={14} className={loading ? "ci-spin" : ""} />
+            Refresh
+          </button>
+          <button className="btn-ghost modal-close" onClick={() => onClose?.()} disabled={restoreBusy} aria-label="Close" title="Close">
+            <FiX size={18} />
+          </button>
+        </div>
+      </header>
 
-            {loadError && <div className="ci-banner error">{loadError}</div>}
-            {!loadError && !canEdit && (
-              <div className="ci-banner">
-                You can inspect this checkpoint, but only collaborators with edit access can restore files.
+      {loadError && <div className="ci-banner error">{loadError}</div>}
+      {!loadError && !canEdit && (
+        <div className="ci-banner">
+          You can look at this checkpoint, but only people who can edit the project can restore it.
+        </div>
+      )}
+      {!loadError && changedBlockDocuments.length > 0 && (
+        <div className="ci-banner">
+          Restoring the whole checkpoint also restores {changedBlockDocuments.length} block{" "}
+          {changedBlockDocuments.length === 1 ? "file" : "files"}. Restoring selected files leaves block files unchanged.
+        </div>
+      )}
+
+      <div className="ci-body">
+        <aside className="ci-sidebar">
+          <div className="ci-sidebar-search">
+            <FiSearch size={14} />
+            <input
+              type="text"
+              value={fileQuery}
+              onChange={(event) => setFileQuery(event.target.value)}
+              placeholder="Filter files"
+              aria-label="Filter files"
+            />
+          </div>
+
+          <div className="ci-sidebar-toolbar">
+            <span className="ci-sidebar-count">
+              {changedFiles.length} changed
+              {unchangedCount > 0 && (
+                <button
+                  type="button"
+                  className={`ci-link ${showUnchanged ? "active" : ""}`}
+                  onClick={() => setShowUnchanged((value) => !value)}
+                >
+                  {showUnchanged ? "Hide" : "Show"} {unchangedCount} unchanged
+                </button>
+              )}
+            </span>
+            {canEdit && (
+              <div className="ci-sidebar-select">
+                <button
+                  type="button"
+                  className="ci-link"
+                  onClick={() => setSelectedFileNames(changedFiles.map((entry) => entry.file_name))}
+                  disabled={!changedFiles.length || restoreBusy || loading}
+                >
+                  Select all
+                </button>
+                <button
+                  type="button"
+                  className="ci-link"
+                  onClick={() => setSelectedFileNames([])}
+                  disabled={!selectedFileNames.length || restoreBusy}
+                >
+                  Clear
+                </button>
               </div>
             )}
+          </div>
 
-            <div className="ci-body">
-              <aside className="ci-sidebar">
-                <div className="ci-sidebar-search">
-                  <FiSearch size={14} />
-                  <input
-                    type="text"
-                    value={fileQuery}
-                    onChange={(event) => setFileQuery(event.target.value)}
-                    placeholder="Filter files"
-                    aria-label="Filter files"
-                  />
-                </div>
-
-                <div className="ci-sidebar-toolbar">
-                  <span className="ci-sidebar-count">
-                    {changedFiles.length} changed
-                    {unchangedCount > 0 && (
-                      <button
-                        type="button"
-                        className={`ci-link ${showUnchanged ? "active" : ""}`}
-                        onClick={() => setShowUnchanged((value) => !value)}
-                      >
-                        {showUnchanged ? "Hide" : "Show"} {unchangedCount} unchanged
-                      </button>
+          <div className="ci-file-list">
+            {loading && <div className="ci-empty">Loading checkpoint comparison…</div>}
+            {!loading && visibleFiles.length === 0 && (
+              <div className="ci-empty">
+                {files.length === 0 ? "This checkpoint has no files to inspect." : "No files match this filter."}
+              </div>
+            )}
+            {!loading &&
+              visibleFiles.map((entry) => {
+                const isActive = activeFile?.file_name === entry.file_name;
+                const isSelected = selectedFileNames.includes(entry.file_name);
+                const tone = CHECKPOINT_FILE_STATUS_TONES[entry.status] || "unchanged";
+                const stats = statsByFile.get(entry.file_name) || { additions: 0, removals: 0 };
+                return (
+                  <div key={entry.file_name} className={`ci-file ${isActive ? "active" : ""}`}>
+                    {canEdit && (
+                      <input
+                        type="checkbox"
+                        className="ci-file-check"
+                        aria-label={`Select ${entry.file_name}`}
+                        checked={isSelected}
+                        onChange={() => toggleSelectedFile(entry.file_name)}
+                        disabled={restoreBusy}
+                      />
                     )}
+                    <button
+                      type="button"
+                      className="ci-file-button"
+                      onClick={() => setActiveFileName(entry.file_name)}
+                      title={`${entry.file_name} — ${CHECKPOINT_FILE_STATUS_LABELS[entry.status] || entry.status}`}
+                    >
+                      <span className={`ci-file-glyph tone-${tone}`}>{STATUS_GLYPH[entry.status] || "•"}</span>
+                      <span className="ci-file-name">{entry.file_name}</span>
+                      <Stat additions={stats.additions} removals={stats.removals} />
+                    </button>
+                  </div>
+                );
+              })}
+          </div>
+        </aside>
+
+        <section className="ci-diff">
+          {activeFile ? (
+            <>
+              <div className="ci-diff-toolbar">
+                <div className="ci-diff-file">
+                  <span className={`ci-file-glyph tone-${CHECKPOINT_FILE_STATUS_TONES[activeFile.status] || "unchanged"}`}>
+                    {STATUS_GLYPH[activeFile.status] || "•"}
                   </span>
-                  {canEdit && (
-                    <div className="ci-sidebar-select">
-                      <button
-                        type="button"
-                        className="ci-link"
-                        onClick={() => setSelectedFileNames(changedFiles.map((entry) => entry.file_name))}
-                        disabled={!changedFiles.length || restoreBusy || loading}
-                      >
-                        Select all
-                      </button>
-                      <button
-                        type="button"
-                        className="ci-link"
-                        onClick={() => setSelectedFileNames([])}
-                        disabled={!selectedFileNames.length || restoreBusy}
-                      >
-                        Clear
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <div className="ci-file-list">
-                  {loading && <div className="ci-empty">Loading checkpoint comparison…</div>}
-                  {!loading && visibleFiles.length === 0 && (
-                    <div className="ci-empty">
-                      {files.length === 0 ? "This checkpoint has no files to inspect." : "No files match this filter."}
-                    </div>
-                  )}
-                  {!loading &&
-                    visibleFiles.map((entry) => {
-                      const isActive = activeFile?.file_name === entry.file_name;
-                      const isSelected = selectedFileNames.includes(entry.file_name);
-                      const tone = CHECKPOINT_FILE_STATUS_TONES[entry.status] || "unchanged";
-                      const stats = statsByFile.get(entry.file_name) || { additions: 0, removals: 0 };
-                      return (
-                        <div key={entry.file_name} className={`ci-file ${isActive ? "active" : ""}`}>
-                          {canEdit && (
-                            <input
-                              type="checkbox"
-                              className="ci-file-check"
-                              aria-label={`Select ${entry.file_name}`}
-                              checked={isSelected}
-                              onChange={() => toggleSelectedFile(entry.file_name)}
-                              disabled={restoreBusy}
-                            />
-                          )}
-                          <button
-                            type="button"
-                            className="ci-file-button"
-                            onClick={() => setActiveFileName(entry.file_name)}
-                            title={`${entry.file_name} — ${CHECKPOINT_FILE_STATUS_LABELS[entry.status] || entry.status}`}
-                          >
-                            <span className={`ci-file-glyph tone-${tone}`}>{STATUS_GLYPH[entry.status] || "•"}</span>
-                            <span className="ci-file-name">{entry.file_name}</span>
-                            <Stat additions={stats.additions} removals={stats.removals} />
-                          </button>
-                        </div>
-                      );
-                    })}
-                </div>
-              </aside>
-
-              <section className="ci-diff">
-                {activeFile ? (
-                  <>
-                    <div className="ci-diff-toolbar">
-                      <div className="ci-diff-file">
-                        <span className={`ci-file-glyph tone-${CHECKPOINT_FILE_STATUS_TONES[activeFile.status] || "unchanged"}`}>
-                          {STATUS_GLYPH[activeFile.status] || "•"}
-                        </span>
-                        <div className="ci-diff-file-text">
-                          <div className="ci-diff-path">{activeFile.file_name}</div>
-                          <div className="ci-diff-sub">
-                            {CHECKPOINT_FILE_STATUS_LABELS[activeFile.status] || activeFile.status}
-                            {activeStats && (activeStats.additions > 0 || activeStats.removals > 0) && (
-                              <>
-                                {" · "}
-                                <Stat additions={activeStats.additions} removals={activeStats.removals} />
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="ci-diff-controls">
-                        {changeCount > 0 && (
-                          <div className="ci-nav">
-                            <button type="button" title="Previous change" onClick={() => jumpToChange(-1)}>
-                              <FiChevronUp size={15} />
-                            </button>
-                            <button type="button" title="Next change" onClick={() => jumpToChange(1)}>
-                              <FiChevronDown size={15} />
-                            </button>
-                          </div>
-                        )}
-                        <div className="ci-toggle" role="group" aria-label="Diff view mode">
-                          <button
-                            type="button"
-                            className={viewMode === "unified" ? "active" : ""}
-                            onClick={() => setViewMode("unified")}
-                            title="Unified view"
-                          >
-                            <FiList size={14} /> Unified
-                          </button>
-                          <button
-                            type="button"
-                            className={viewMode === "split" ? "active" : ""}
-                            onClick={() => setViewMode("split")}
-                            title="Side-by-side view"
-                          >
-                            <FiColumns size={14} /> Split
-                          </button>
-                        </div>
-                        {canEdit && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary ci-restore-file"
-                            onClick={handleRestoreActiveFile}
-                            disabled={restoreBusy}
-                          >
-                            <FiCornerUpLeft size={14} />
-                            {restoreBusy ? "Restoring…" : "Restore file"}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {viewMode === "split" && (
-                      <div className="ci-split-head">
-                        <span>Checkpoint</span>
-                        <span>Current</span>
-                      </div>
-                    )}
-
-                    <div className={`ci-diff-scroll ${viewMode === "split" ? "is-split" : ""}`} ref={diffScrollRef}>
-                      {diffRows.length === 0 ? (
-                        <div className="ci-empty">No content differences in this file.</div>
-                      ) : viewMode === "split" ? (
-                        splitRows.map((row, index) =>
-                          row.type === "collapsed"
-                            ? renderCollapse(row, `${activeFileName}|c|${index}`)
-                            : renderSplitRow(row, `s-${index}`)
-                        )
-                      ) : (
-                        diffRows.map((row, index) =>
-                          row.type === "collapsed"
-                            ? renderCollapse(row, `${activeFileName}|c|${index}`)
-                            : renderUnifiedRow(row, `u-${index}`)
-                        )
+                  <div className="ci-diff-file-text">
+                    <div className="ci-diff-path">{activeFile.file_name}</div>
+                    <div className="ci-diff-sub">
+                      {CHECKPOINT_FILE_STATUS_LABELS[activeFile.status] || activeFile.status}
+                      {activeStats && (activeStats.additions > 0 || activeStats.removals > 0) && (
+                        <>
+                          {" · "}
+                          <Stat additions={activeStats.additions} removals={activeStats.removals} />
+                        </>
                       )}
                     </div>
-                  </>
-                ) : (
-                  <div className="ci-empty">Select a file to preview its diff.</div>
-                )}
-              </section>
-            </div>
+                  </div>
+                </div>
 
-            <footer className="ci-footer">
-              <div className="ci-footer-copy">
-                {selectedFileNames.length > 0
-                  ? `${selectedFileNames.length} file${selectedFileNames.length === 1 ? "" : "s"} selected for restore`
-                  : "Tick files in the list to restore only those, or restore the whole checkpoint."}
-                {selectedHasAddedFiles && (
-                  <span className="ci-footer-warning">Selected files added after this checkpoint will be deleted.</span>
-                )}
+                <div className="ci-diff-controls">
+                  {changeCount > 0 && (
+                    <div className="ci-nav">
+                      <button type="button" title="Previous change" onClick={() => jumpToChange(-1)}>
+                        <FiChevronUp size={15} />
+                      </button>
+                      <button type="button" title="Next change" onClick={() => jumpToChange(1)}>
+                        <FiChevronDown size={15} />
+                      </button>
+                    </div>
+                  )}
+                  <div className="ci-toggle" role="group" aria-label="Diff view mode">
+                    <button
+                      type="button"
+                      className={viewMode === "unified" ? "active" : ""}
+                      onClick={() => setViewMode("unified")}
+                      title="Unified view"
+                    >
+                      <FiList size={14} /> Unified
+                    </button>
+                    <button
+                      type="button"
+                      className={viewMode === "split" ? "active" : ""}
+                      onClick={() => setViewMode("split")}
+                      title="Side-by-side view"
+                    >
+                      <FiColumns size={14} /> Split
+                    </button>
+                  </div>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      className="btn-secondary ci-restore-file"
+                      onClick={handleRestoreActiveFile}
+                      disabled={restoreBusy}
+                    >
+                      <FiCornerUpLeft size={14} />
+                      {restoreBusy ? "Restoring…" : "Restore file"}
+                    </button>
+                  )}
+                </div>
               </div>
-              {canEdit && (
-                <div className="ci-footer-actions">
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() => handleRestoreSelection(selectedFileNames, selectedFiles)}
-                    disabled={!selectedFileNames.length || restoreBusy}
-                  >
-                    {restoreBusy ? "Restoring…" : "Restore selected"}
-                  </button>
-                  <button className="btn btn-primary" onClick={handleRestoreFull} disabled={loading || restoreBusy}>
-                    {restoreBusy ? "Restoring…" : "Restore full checkpoint"}
-                  </button>
+
+              {viewMode === "split" && (
+                <div className="ci-split-head">
+                  <span>Checkpoint</span>
+                  <span>Current</span>
                 </div>
               )}
-            </footer>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+
+              <div className={`ci-diff-scroll ${viewMode === "split" ? "is-split" : ""}`} ref={diffScrollRef}>
+                {diffRows.length === 0 ? (
+                  <div className="ci-empty">No content differences in this file.</div>
+                ) : viewMode === "split" ? (
+                  splitRows.map((row, index) =>
+                    row.type === "collapsed"
+                      ? renderCollapse(row, `${activeFileName}|c|${index}`)
+                      : renderSplitRow(row, `s-${index}`)
+                  )
+                ) : (
+                  diffRows.map((row, index) =>
+                    row.type === "collapsed"
+                      ? renderCollapse(row, `${activeFileName}|c|${index}`)
+                      : renderUnifiedRow(row, `u-${index}`)
+                  )
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="ci-empty">Select a file to preview its diff.</div>
+          )}
+        </section>
+      </div>
+
+      <footer className="ci-footer">
+        <div className="ci-footer-copy">
+          {selectedFileNames.length > 0
+            ? `${selectedFileNames.length} file${selectedFileNames.length === 1 ? "" : "s"} selected for restore`
+            : "Tick files in the list to restore only those, or restore the whole checkpoint."}
+          {selectedHasAddedFiles && (
+            <span className="ci-footer-warning">Selected files added after this checkpoint will be deleted.</span>
+          )}
+        </div>
+        {canEdit && (
+          <div className="ci-footer-actions">
+            <button
+              className="btn-secondary"
+              onClick={() => handleRestoreSelection(selectedFileNames, selectedFiles)}
+              disabled={!selectedFileNames.length || restoreBusy}
+            >
+              {restoreBusy ? "Restoring…" : "Restore selected"}
+            </button>
+            <button className="btn" onClick={handleRestoreFull} disabled={loading || restoreBusy}>
+              {restoreBusy ? "Restoring…" : "Restore full checkpoint"}
+            </button>
+          </div>
+        )}
+      </footer>
+    </Modal>
   );
 }
