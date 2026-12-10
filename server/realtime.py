@@ -17,6 +17,7 @@ logger = logging.getLogger("pycollab.runtime")
 
 # Presence tracking
 presence = {}  # project_id -> {sid: {user_id, name, color, cursor}}
+presence_changes: Dict[int, set] = {}  # project_id -> sids whose entry changed since the last flush
 voice_rooms: Dict[int, Dict[str, Dict[str, Any]]] = {}  # project_id -> {sid: participant}
 
 
@@ -115,6 +116,7 @@ class _BlockOp:
     base_hash: str
     result_hash: str
     created_at: Optional[dt.datetime] = None
+    replay_bytes: int = 0  # what this op adds to a replay message
     ts: float = field(default_factory=time.monotonic)
 
 
@@ -247,6 +249,7 @@ def _begin_project_realtime_retirement(
 
     presence.pop(project_id, None)
     project_presence_broadcaster.cancel(project_id)
+    presence_changes.pop(project_id, None)
     analytics.room_emptied(project_id)
     voice_rooms.pop(project_id, None)
     _remote_hub_sessions.pop(project_id, None)

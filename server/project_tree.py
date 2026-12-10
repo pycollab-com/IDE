@@ -1,7 +1,7 @@
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from . import models, schemas
 from .access import _fence_project_mutation_access
@@ -97,6 +97,16 @@ def _tree_ancestor_paths(path: str) -> List[str]:
     return ancestors
 
 
+def _project_files_without_content(db: Session, project_id: int) -> List[models.ProjectFile]:
+    """For tree work, which needs names and order but never what's in the files."""
+    return (
+        db.query(models.ProjectFile)
+        .options(defer(models.ProjectFile.content))
+        .filter(models.ProjectFile.project_id == project_id)
+        .all()
+    )
+
+
 def _occupied_tree_paths(
     db: Session,
     project_id: int,
@@ -116,7 +126,7 @@ def _occupied_tree_paths(
         for ancestor in _tree_ancestor_paths(folder_path):
             occupied.setdefault(ancestor.lower(), ancestor)
 
-    for project_file in db.query(models.ProjectFile).filter(models.ProjectFile.project_id == project_id).all():
+    for project_file in _project_files_without_content(db, project_id):
         if project_file.id in ignore_file_ids:
             continue
         file_path = _normalize_tree_path(project_file.name, label="File path")
@@ -193,6 +203,7 @@ def _folder_subtree(
     )
     files = (
         db.query(models.ProjectFile)
+        .options(defer(models.ProjectFile.content))
         .filter(
             models.ProjectFile.project_id == project_id,
             models.ProjectFile.name.startswith(prefix, autoescape=True),
@@ -250,7 +261,7 @@ def _apply_tree_order(
     ordered_siblings: List[schemas.ProjectTreeOrderItem],
 ) -> None:
     parent = _normalize_tree_path(parent_path, allow_empty=True, label="Target folder")
-    files_by_id = {entry.id: entry for entry in db.query(models.ProjectFile).filter(models.ProjectFile.project_id == project_id).all()}
+    files_by_id = {entry.id: entry for entry in _project_files_without_content(db, project_id)}
     folders_by_id = {entry.id: entry for entry in db.query(models.ProjectFolder).filter(models.ProjectFolder.project_id == project_id).all()}
 
     for index, item in enumerate(ordered_siblings):
@@ -268,7 +279,7 @@ def _apply_tree_order(
 def _next_tree_sort_order(db: Session, project_id: int, parent_path: str) -> int:
     parent = _normalize_tree_path(parent_path, allow_empty=True, label="Parent folder")
     max_order = 0
-    files = db.query(models.ProjectFile).filter(models.ProjectFile.project_id == project_id).all()
+    files = _project_files_without_content(db, project_id)
     folders = db.query(models.ProjectFolder).filter(models.ProjectFolder.project_id == project_id).all()
     for project_file in files:
         if _tree_parent_path(project_file.name) == parent:
@@ -320,7 +331,7 @@ def _project_folder_payload(folder: models.ProjectFolder) -> Dict[str, Any]:
 
 
 def _project_tree_payload(db: Session, project_id: int, *, include_revs: bool = False) -> Dict[str, Any]:
-    project = db.query(models.Project).filter(models.Project.id == project_id).first()
+    project = db.get(models.Project, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 

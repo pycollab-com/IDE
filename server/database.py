@@ -20,12 +20,21 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))  # folder of database.py
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{os.path.join(BASE_DIR, 'app.db')}")
 if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+# FastAPI runs sync endpoints on up to 40 threads, each holding a connection
+# for its request. With fewer connections than that, the threads drain the pool
+# and anything else waiting on it (socket handlers, background tasks) stalls
+# for the 30 s pool timeout.
+POOL_SIZE = 10
+POOL_MAX_OVERFLOW = 40
+
 # Handle connection arguments based on database type
 if DATABASE_URL.startswith("sqlite"):
     connect_args = {"check_same_thread": False}
     engine_kwargs = {"connect_args": connect_args, "future": True}
     if DATABASE_URL in {"sqlite://", "sqlite:///:memory:"}:
         engine_kwargs["poolclass"] = StaticPool
+    else:
+        engine_kwargs.update(pool_size=POOL_SIZE, max_overflow=POOL_MAX_OVERFLOW)
     engine = create_engine(DATABASE_URL, **engine_kwargs)
 
     @event.listens_for(engine, "connect")
@@ -48,8 +57,8 @@ elif DATABASE_URL.startswith("postgresql"):
         connection_url,
         pool_pre_ping=True,  # Verify connections before using them
         pool_recycle=300,    # Recycle connections after 5 minutes
-        pool_size=5,         # Maximum number of connections in pool
-        max_overflow=10,     # Maximum overflow connections
+        pool_size=POOL_SIZE,
+        max_overflow=POOL_MAX_OVERFLOW,
         future=True
     )
 else:

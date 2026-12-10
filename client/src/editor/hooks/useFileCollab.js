@@ -72,6 +72,8 @@ export function useFileCollab({
   workspace,
 }) {
   const collabRef = useRef({});
+  // fileId -> resolvers waiting for the file to have no unacknowledged edits.
+  const idleWaitersRef = useRef(new Map());
   // True while any file has edits the server hasn't confirmed yet (the "Saving…" indicator).
   const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
   const refreshSaveState = () =>
@@ -82,11 +84,15 @@ export function useFileCollab({
   };
 
   // Forget sync state for files that no longer exist (deleted by anyone), so their
-  // never-to-be-confirmed edits don't leave the editor stuck on "Saving…".
+  // never-to-be-confirmed edits don't leave the editor stuck on "Saving…" or a
+  // flush waiting on them.
   useEffect(() => {
     const existing = new Set(files.map((file) => String(file.id)));
     Object.keys(collabRef.current).forEach((fileId) => {
-      if (!existing.has(fileId)) delete collabRef.current[fileId];
+      if (existing.has(fileId)) return;
+      delete collabRef.current[fileId];
+      idleWaitersRef.current.get(Number(fileId))?.forEach((resolve) => resolve());
+      idleWaitersRef.current.delete(Number(fileId));
     });
     refreshSaveState();
   }, [files]);
@@ -102,6 +108,16 @@ export function useFileCollab({
       collabRef.current[fileId] = { rev: 0, pending: null, buffer: null, baseDoc: null, inFlight: false, opId: null };
     }
     return collabRef.current[fileId];
+  };
+
+  const isIdle = (st) => !st.pending && !st.buffer && !st.inFlight;
+
+  const notifyIfIdle = (fileId) => {
+    const st = collabRef.current[fileId];
+    const waiters = idleWaitersRef.current.get(Number(fileId));
+    if (!st || !waiters || !isIdle(st)) return;
+    idleWaitersRef.current.delete(Number(fileId));
+    waiters.forEach((resolve) => resolve());
   };
 
   const applyRemoteChangeSet = (changeSet) => {
@@ -156,6 +172,7 @@ export function useFileCollab({
       st.buffer = null;
       st.inFlight = false;
       st.opId = st.pending ? makeOpId() : null;
+      notifyIfIdle(fileId);
       return;
     }
 
@@ -229,19 +246,28 @@ export function useFileCollab({
     );
   };
 
-  const flushEdits = async (fileId, timeoutMs = 2000) => {
+  // Resolves once every edit to the file is acknowledged (e.g. before a run).
+  const flushEdits = (fileId, timeoutMs = 2000) => {
     const st = getCollabState(fileId);
-    if (!st) return { ok: true };
+    if (!st) return Promise.resolve({ ok: true });
 
     if (st.pending && !st.inFlight) sendPendingOp(fileId);
+    if (isIdle(st)) return Promise.resolve({ ok: true });
 
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      if (!st.pending && !st.buffer && !st.inFlight) return { ok: true };
-      await new Promise((r) => setTimeout(r, 25));
-    }
-
-    return { ok: false, reason: "timeout" };
+    return new Promise((resolve) => {
+      const key = Number(fileId);
+      const waiters = idleWaitersRef.current.get(key) || new Set();
+      const done = () => {
+        window.clearTimeout(timer);
+        resolve({ ok: true });
+      };
+      const timer = window.setTimeout(() => {
+        waiters.delete(done);
+        resolve({ ok: false, reason: "timeout" });
+      }, timeoutMs);
+      waiters.add(done);
+      idleWaitersRef.current.set(key, waiters);
+    });
   };
 
   const flushAllEdits = async () => {
@@ -300,6 +326,7 @@ export function useFileCollab({
       st.opId = makeOpId();
       sendPendingOp(fileId);
     }
+    notifyIfIdle(fileId);
   };
 
   const handleReject = (data) => {
@@ -366,6 +393,7 @@ export function useFileCollab({
         sendPendingOp(fileId);
       }
       setFiles((prev) => prev.map((f) => (f.id === fileId ? { ...f, content: mergedText } : f)));
+      notifyIfIdle(fileId);
       return;
     }
 
@@ -376,6 +404,7 @@ export function useFileCollab({
       });
     }
     setFiles((prev) => prev.map((f) => (f.id === fileId ? { ...f, content } : f)));
+    notifyIfIdle(fileId);
   };
 
   useSocketEvents(socket, {

@@ -1,6 +1,8 @@
+import asyncio
 import datetime as dt
 import json
 import os
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -316,3 +318,24 @@ def test_unreadable_geoip_database_falls_back_to_timezone(tmp_path, monkeypatch)
         assert geo.resolve_country({"x-real-ip": "8.8.8.8"}, "127.0.0.1", "Asia/Singapore") == ("SG", "timezone")
     finally:
         geo._geoip_reader.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_socket_hooks_write_off_the_event_loop(db, monkeypatch):
+    # Socket handlers call these on the event loop, where a commit would stall every connection.
+    loop_thread = threading.get_ident()
+    writer_threads = []
+
+    def session_on_writer_thread():
+        writer_threads.append(threading.get_ident())
+        return TestingSessionLocal()
+
+    monkeypatch.setattr(analytics.database, "SessionLocal", session_on_writer_thread)
+    analytics.record_event_now("session_chat_sent")
+    for _ in range(100):
+        if db.query(models.AnalyticsEvent).filter_by(name="session_chat_sent").count():
+            break
+        await asyncio.sleep(0.01)
+
+    assert writer_threads and loop_thread not in writer_threads
+    assert db.query(models.AnalyticsEvent).filter_by(name="session_chat_sent").count() == 1

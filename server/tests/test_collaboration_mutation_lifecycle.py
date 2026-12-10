@@ -135,6 +135,8 @@ def _ban_actor(fixture):
         db.commit()
     finally:
         db.close()
+    # As the ban endpoints do after committing.
+    access_module._revoke_user_socket_sessions(fixture["actor_id"], fixture["actor_incarnation"])
 
 
 def _delete_actor(fixture):
@@ -147,6 +149,8 @@ def _delete_actor(fixture):
         realtime_module._clear_user_block_cleanup_caches(cleanup)
     finally:
         db.close()
+    # As account deletion does after committing.
+    access_module._revoke_user_socket_sessions(fixture["actor_id"], fixture["actor_incarnation"])
 
 
 def _delete_and_reuse_actor(fixture):
@@ -346,83 +350,6 @@ async def test_queued_file_resync_stops_after_actor_revocation(
 
 
 @pytest.mark.asyncio
-async def test_file_resync_revalidates_after_rejection_commit(
-    tmp_path,
-    monkeypatch,
-):
-    fixture = _create_lifecycle_fixture(
-        tmp_path,
-        "post-commit-file-resync",
-        with_file=True,
-    )
-    session = _stamped_project_session(fixture)
-    sid = "post-commit-file-resync-sid"
-    realtime_module._sid_info[sid] = session
-    emitted = []
-    revoked = False
-
-    async def fake_emit(event, payload=None, **kwargs):
-        emitted.append((event, payload, kwargs))
-
-    raw_session_factory = fixture["session_factory"]
-
-    def revoking_session_factory():
-        nonlocal revoked
-        db = raw_session_factory()
-        original_commit = db.commit
-
-        def commit_and_revoke():
-            nonlocal revoked
-            original_commit()
-            if not revoked:
-                revoked = True
-                _ban_actor(fixture)
-                project_sids, message_sids = access_module._revoke_user_socket_sessions(
-                    fixture["actor_id"],
-                    fixture["actor_incarnation"],
-                )
-                assert project_sids == [sid]
-                assert message_sids == []
-
-        db.commit = commit_and_revoke
-        return db
-
-    monkeypatch.setattr(database_module, "SessionLocal", revoking_session_factory)
-    monkeypatch.setattr(realtime_module.sio, "emit", fake_emit)
-
-    state_db = raw_session_factory()
-    try:
-        state = file_sync_module._ensure_file_state(
-            state_db,
-            fixture["project_id"],
-            fixture["file_id"],
-        )
-        assert state is not None
-    finally:
-        state_db.close()
-    state.content = "current-secret"
-    state.rev = 1
-    state.base_rev = 1
-
-    await file_sync_module.file_op(
-        sid,
-        {
-            "projectId": fixture["project_id"],
-            "fileId": fixture["file_id"],
-            "baseRev": 0,
-            "changeset": [[3, "ignored"]],
-            "opId": "post-commit-file-resync",
-        },
-    )
-
-    assert revoked
-    assert session["is_banned"] is True
-    assert session["can_edit"] is False
-    assert emitted == []
-    fixture["engine"].dispose()
-
-
-@pytest.mark.asyncio
 async def test_http_file_commit_failure_keeps_authoritative_cache(
     tmp_path,
     monkeypatch,
@@ -471,91 +398,6 @@ async def test_http_file_commit_failure_keeps_authoritative_cache(
     assert state.rev == 0
     assert state.ops == []
     fixture["engine"].dispose()
-
-
-def test_file_operation_holds_lifecycle_fence_through_commit(tmp_path, monkeypatch):
-    fixture = _create_lifecycle_fixture(
-        tmp_path,
-        "operation-first-file",
-        with_file=True,
-    )
-    realtime_module._sid_info["operation-first-file-sid"] = _stamped_project_session(fixture)
-    emitted = []
-    operation_fenced = threading.Event()
-    release_operation = threading.Event()
-    deletion_started = threading.Event()
-    deletion_finished = threading.Event()
-    thread_errors = []
-    original_fence = access_module._fence_socket_session_lifecycle
-
-    async def fake_emit(event, payload=None, **kwargs):
-        emitted.append((event, payload, kwargs))
-
-    def pause_after_fence(db, session):
-        allowed = original_fence(db, session)
-        if allowed and session.get("user_id") == fixture["actor_id"]:
-            operation_fenced.set()
-            if not release_operation.wait(timeout=3):
-                raise RuntimeError("timed out releasing file operation")
-        return allowed
-
-    monkeypatch.setattr(database_module, "SessionLocal", fixture["session_factory"])
-    monkeypatch.setattr(file_sync_module, "_fence_socket_session_lifecycle", pause_after_fence)
-    monkeypatch.setattr(realtime_module.sio, "emit", fake_emit)
-
-    def run_operation():
-        try:
-            asyncio.run(
-                file_sync_module.file_op(
-                    "operation-first-file-sid",
-                    {
-                        "projectId": fixture["project_id"],
-                        "fileId": fixture["file_id"],
-                        "baseRev": 0,
-                        "changeset": [[3, "new"]],
-                        "opId": "operation-first-file",
-                    },
-                )
-            )
-        except Exception as exc:  # pragma: no cover - asserted below
-            thread_errors.append(exc)
-
-    def delete_actor():
-        deletion_started.set()
-        try:
-            _delete_actor(fixture)
-        except Exception as exc:  # pragma: no cover - asserted below
-            thread_errors.append(exc)
-        finally:
-            deletion_finished.set()
-
-    operation_thread = threading.Thread(target=run_operation)
-    deletion_thread = threading.Thread(target=delete_actor)
-    operation_thread.start()
-    assert operation_fenced.wait(timeout=2)
-    deletion_thread.start()
-    assert deletion_started.wait(timeout=1)
-    assert not deletion_finished.wait(timeout=0.1)
-    release_operation.set()
-    operation_thread.join(timeout=5)
-    deletion_thread.join(timeout=5)
-
-    try:
-        assert not operation_thread.is_alive()
-        assert not deletion_thread.is_alive()
-        assert thread_errors == []
-        verify_db = fixture["session_factory"]()
-        try:
-            persisted = verify_db.get(models.ProjectFile, fixture["file_id"])
-            assert persisted is not None
-            assert persisted.content == "new"
-            assert verify_db.get(models.User, fixture["actor_id"]) is None
-        finally:
-            verify_db.close()
-        assert realtime_module._file_states[fixture["file_id"]].content == "new"
-        assert [event for event, *_ in emitted] == ["file_op", "op_ack"]
-    finally:
-        fixture["engine"].dispose()
 
 
 @pytest.mark.parametrize(

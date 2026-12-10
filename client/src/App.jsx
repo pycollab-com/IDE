@@ -1,34 +1,34 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate, useNavigationType, useParams } from "react-router-dom";
-import { dracula } from "@uiw/codemirror-theme-dracula";
 import api, { isBannedDetail } from "./api";
 import { getToken, hasToken, setToken } from "./auth";
-import { connectMessagingSocket, disconnectMessagingSocket } from "./messaging/messagingSocket";
 import { clearPersistentSession, initializePersistentState } from "./persistentState";
 import { loadStoredUser, storeUser } from "./session";
 import useServiceStatus from "./hooks/useServiceStatus";
 import OfflineBanner from "./components/OfflineBanner";
-import Layout from "./components/Layout";
-import LoginPage from "./pages/Login";
-import RegisterPage from "./pages/Register";
-import Onboarding from "./pages/Onboarding";
-import Dashboard from "./pages/Dashboard";
-import HostedEditorPage from "./pages/HostedEditor";
-import LocalEditorPage from "./pages/LocalEditor";
-import SettingsPage from "./pages/Settings";
-import ProfilePage from "./pages/Profile";
-import ExplorePage from "./pages/Explore";
-import MessagesPage from "./pages/Messages";
-import AdminPage from "./pages/admin/AdminPage";
-import NotFound from "./pages/NotFound";
-import Privacy from "./pages/Privacy";
-import BannedPage from "./pages/Banned";
-import ShareJoin from "./pages/ShareJoin";
-import CachedProjectPage from "./pages/CachedProject";
 import { isProjectPublicId } from "./projects/projectPaths";
 import { DialogHost } from "./ui/dialogs";
 import { Toaster } from "./ui/toasts";
 import { getDesktopContext } from "./utils/desktopBridge";
+
+// Each page is its own chunk, so a visit downloads only the page it opens.
+const Dashboard = lazy(() => import("./pages/Dashboard"));
+const HostedEditorPage = lazy(() => import("./pages/HostedEditor"));
+const LocalEditorPage = lazy(() => import("./pages/LocalEditor"));
+const CachedProjectPage = lazy(() => import("./pages/CachedProject"));
+const LoginPage = lazy(() => import("./pages/Login"));
+const RegisterPage = lazy(() => import("./pages/Register"));
+const Onboarding = lazy(() => import("./pages/Onboarding"));
+const AdminPage = lazy(() => import("./pages/admin/AdminPage"));
+const SettingsPage = lazy(() => import("./pages/Settings"));
+const ProfilePage = lazy(() => import("./pages/Profile"));
+const ExplorePage = lazy(() => import("./pages/Explore"));
+const MessagesPage = lazy(() => import("./pages/Messages"));
+const NotFound = lazy(() => import("./pages/NotFound"));
+const Privacy = lazy(() => import("./pages/Privacy"));
+const BannedPage = lazy(() => import("./pages/Banned"));
+const ShareJoin = lazy(() => import("./pages/ShareJoin"));
+const Layout = lazy(() => import("./components/Layout"));
 
 const SESSION_CHECK_TIMEOUT_MS = 8000;
 
@@ -36,6 +36,12 @@ const SessionLoading = () => (
   <main className="session-loading" aria-live="polite" aria-busy="true">
     <div className="spinner" aria-hidden="true" />
     <p>Checking your login…</p>
+  </main>
+);
+
+const PageLoading = () => (
+  <main className="session-loading" aria-busy="true">
+    <div className="spinner" aria-hidden="true" />
   </main>
 );
 
@@ -105,7 +111,6 @@ export default function App() {
   const isAuthRoute = location.pathname === "/login" || location.pathname === "/register";
   const hasCompletedHostedCheck = Boolean(serviceStatus.checkedAt);
   const hostedOffline = hasCompletedHostedCheck && serviceStatus.hostedOnline === false;
-  const editorTheme = dracula;
   const authFetchPendingRef = useRef(false);
 
   // Client-side navigation keeps the previous page's scroll position. Start new
@@ -237,8 +242,12 @@ export default function App() {
 
   useEffect(() => {
     if (!user?.id || user.is_banned || !serviceStatus.hostedOnline) return undefined;
-    connectMessagingSocket();
-    return disconnectMessagingSocket;
+    // Loaded on demand so signed-out pages don't download the socket client.
+    const messaging = import("./messaging/messagingSocket");
+    messaging.then(({ connectMessagingSocket }) => connectMessagingSocket());
+    return () => {
+      messaging.then(({ disconnectMessagingSocket }) => disconnectMessagingSocket());
+    };
   }, [user?.id, user?.is_banned, serviceStatus.hostedOnline]);
 
   useEffect(() => {
@@ -307,6 +316,7 @@ export default function App() {
       {isAuthRoute ? null : (
         <OfflineBanner hostedOnline={serviceStatus.hostedOnline} localOnline={serviceStatus.localOnline} />
       )}
+      <Suspense fallback={<PageLoading />}>
       <Routes>
           <Route path="/welcome" element={<Navigate to={authenticated ? "/" : "/login"} replace />} />
           <Route
@@ -329,13 +339,13 @@ export default function App() {
           <Route path="/local" element={<Navigate to="/" replace />} />
           <Route
             path="/local/projects/:id"
-            element={<LocalEditorPage editorTheme={editorTheme} desktopContext={desktopContext} />}
+            element={<LocalEditorPage desktopContext={desktopContext} />}
           />
           <Route
             path="/cached/projects/:id"
             element={
               <ProtectedRoute authenticated={authenticated} user={user} onLogout={logout}>
-                <CachedProjectPage user={user} hostedOnline={Boolean(serviceStatus.hostedOnline)} editorTheme={editorTheme} />
+                <CachedProjectPage user={user} hostedOnline={Boolean(serviceStatus.hostedOnline)} />
               </ProtectedRoute>
             }
           />
@@ -383,9 +393,9 @@ export default function App() {
             element={
               <ProtectedRoute authenticated={authenticated} user={user} onLogout={logout} requirePublicProjectId>
                 {serviceStatus.hostedOnline ? (
-                  <HostedEditorPage user={user} onLogout={logout} editorTheme={editorTheme} />
+                  <HostedEditorPage user={user} onLogout={logout} />
                 ) : (
-                  <CachedProjectPage user={user} hostedOnline={false} editorTheme={editorTheme} />
+                  <CachedProjectPage user={user} hostedOnline={false} />
                 )}
               </ProtectedRoute>
             }
@@ -394,6 +404,7 @@ export default function App() {
           <Route path="/share/:code" element={<ShareJoin user={user} />} />
           <Route path="*" element={<NotFound />} />
       </Routes>
+      </Suspense>
       {/* After the routes so dialogs and toasts stack above page modals. */}
       <DialogHost />
       <Toaster />

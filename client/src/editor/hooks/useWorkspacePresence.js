@@ -4,6 +4,36 @@ import { useSocketEvents } from "./useSocketEvents";
 
 const ACTIVITY_MAX_ITEMS = 60;
 const ACTIVITY_AGG_WINDOW_MS = 3500;
+// Remote typing produces an activity entry per keystroke; render them in batches.
+const ACTIVITY_FLUSH_MS = 250;
+// The server drops cursor events past 20/s, so stay under it and always send the latest.
+const CURSOR_EMIT_INTERVAL_MS = 60;
+
+const addActivity = (feed, { kind, text, fileId = null, userId = null, countable = false, ts }) => {
+  if (countable && feed.length) {
+    const head = feed[0];
+    const canMerge =
+      head.kind === kind && head.fileId === fileId && head.userId === userId && ts - head.ts < ACTIVITY_AGG_WINDOW_MS;
+    if (canMerge) {
+      const merged = { ...head, ts, count: (head.count || 1) + 1, text };
+      return [merged, ...feed.slice(1)].slice(0, ACTIVITY_MAX_ITEMS);
+    }
+  }
+  const next = { id: `${ts}-${Math.random().toString(16).slice(2)}`, ts, kind, text, fileId, userId, count: 1 };
+  return [next, ...feed].slice(0, ACTIVITY_MAX_ITEMS);
+};
+
+const normalizePresenceEntry = (entry) => {
+  const blockPresence =
+    entry?.block_presence && typeof entry.block_presence === "object" ? entry.block_presence : null;
+  if (!entry?.cursor || typeof entry.cursor !== "object") {
+    return { ...entry, cursor: null, block_presence: blockPresence };
+  }
+  const from = Number.isInteger(entry.cursor.from) ? entry.cursor.from : 0;
+  const to = Number.isInteger(entry.cursor.to) ? entry.cursor.to : from;
+  const fileId = Number.isInteger(entry.cursor.fileId) ? entry.cursor.fileId : null;
+  return { ...entry, cursor: { from, to, fileId }, block_presence: blockPresence };
+};
 
 export function useWorkspacePresence({
   socket,
@@ -20,10 +50,20 @@ export function useWorkspacePresence({
   const presenceRef = useRef([]);
   const [activityFeed, setActivityFeed] = useState([]);
   const activityBootstrappedRef = useRef(false);
+  const pendingActivityRef = useRef([]);
+  const activityTimerRef = useRef(null);
+  const cursorEmitRef = useRef({ timer: null, sentAt: 0, fileId: null });
 
   useEffect(() => {
     setActivityFeed([]);
     activityBootstrappedRef.current = false;
+    pendingActivityRef.current = [];
+    return () => {
+      window.clearTimeout(activityTimerRef.current);
+      activityTimerRef.current = null;
+      window.clearTimeout(cursorEmitRef.current.timer);
+      cursorEmitRef.current.timer = null;
+    };
   }, [resetKey]);
 
   const resolveUserName = (userId) => {
@@ -37,32 +77,15 @@ export function useWorkspacePresence({
     return file?.name || `file #${fileId}`;
   };
 
-  const pushActivity = ({ kind, text, fileId = null, userId = null, countable = false }) => {
-    const now = Date.now();
-    setActivityFeed((prev) => {
-      if (countable && prev.length) {
-        const head = prev[0];
-        const canMerge =
-          head.kind === kind &&
-          head.fileId === fileId &&
-          head.userId === userId &&
-          now - head.ts < ACTIVITY_AGG_WINDOW_MS;
-        if (canMerge) {
-          const merged = { ...head, ts: now, count: (head.count || 1) + 1, text };
-          return [merged, ...prev.slice(1)].slice(0, ACTIVITY_MAX_ITEMS);
-        }
-      }
-      const next = {
-        id: `${now}-${Math.random().toString(16).slice(2)}`,
-        ts: now,
-        kind,
-        text,
-        fileId,
-        userId,
-        count: 1,
-      };
-      return [next, ...prev].slice(0, ACTIVITY_MAX_ITEMS);
-    });
+  const pushActivity = (entry) => {
+    pendingActivityRef.current.push({ ...entry, ts: Date.now() });
+    if (activityTimerRef.current) return;
+    activityTimerRef.current = window.setTimeout(() => {
+      activityTimerRef.current = null;
+      const batch = pendingActivityRef.current;
+      pendingActivityRef.current = [];
+      setActivityFeed((feed) => batch.reduce(addActivity, feed));
+    }, ACTIVITY_FLUSH_MS);
   };
 
   const applyRemoteCursors = (cursors) => {
@@ -94,16 +117,28 @@ export function useWorkspacePresence({
         label: p.name,
       }));
 
-  const emitCursorPresence = (fileIdOverride = currentFileIdRef.current) => {
+  const sendCursorPresence = (fileId) => {
     if (!socketRef.current?.connected || !socketProjectId) return;
-    if (typeof fileIdOverride !== "number") return;
+    if (typeof fileId !== "number") return;
     const selection = editorViewRef.current?.state.selection.main;
     const from = selection?.from ?? 0;
     const to = selection?.to ?? from;
     socketRef.current.emit("cursor", {
       projectId: socketProjectId,
-      cursor: { from, to, fileId: fileIdOverride },
+      cursor: { from, to, fileId },
     });
+  };
+
+  const emitCursorPresence = (fileIdOverride = currentFileIdRef.current) => {
+    const pending = cursorEmitRef.current;
+    pending.fileId = fileIdOverride;
+    if (pending.timer) return;
+    const wait = Math.max(0, pending.sentAt + CURSOR_EMIT_INTERVAL_MS - Date.now());
+    pending.timer = window.setTimeout(() => {
+      pending.timer = null;
+      pending.sentAt = Date.now();
+      sendCursorPresence(pending.fileId);
+    }, wait);
   };
 
   // Stored cursors are offsets into the open file. Move them with every edit, or
@@ -118,29 +153,18 @@ export function useWorkspacePresence({
   };
 
   const applyIncomingCursor = (userId, incomingCursor) => {
-    const nextPresence = (presenceRef.current || []).map((p) =>
-      p.user_id === userId ? { ...p, cursor: incomingCursor } : p
-    );
+    const previous = presenceRef.current || [];
+    // The UI only shows which file each person is in; positions go straight to CodeMirror.
+    const fileChanged = previous.some((p) => p.user_id === userId && p.cursor?.fileId !== incomingCursor.fileId);
+    const nextPresence = previous.map((p) => (p.user_id === userId ? { ...p, cursor: incomingCursor } : p));
     presenceRef.current = nextPresence;
-    setPresence(nextPresence);
+    if (fileChanged) setPresence(nextPresence);
     const remote = visibleRemoteCursors(nextPresence, currentFileIdRef.current);
     applyRemoteCursors(remote);
   };
 
   const handlePresence = (data) => {
-    const normalizedUsers = (data?.users || []).map((entry) => {
-      const blockPresence =
-        entry?.block_presence && typeof entry.block_presence === "object"
-          ? entry.block_presence
-          : null;
-      if (!entry?.cursor || typeof entry.cursor !== "object") {
-        return { ...entry, cursor: null, block_presence: blockPresence };
-      }
-      const from = Number.isInteger(entry.cursor.from) ? entry.cursor.from : 0;
-      const to = Number.isInteger(entry.cursor.to) ? entry.cursor.to : from;
-      const fileId = Number.isInteger(entry.cursor.fileId) ? entry.cursor.fileId : null;
-      return { ...entry, cursor: { from, to, fileId }, block_presence: blockPresence };
-    });
+    const normalizedUsers = (data?.users || []).map(normalizePresenceEntry);
     const previousUsers = presenceRef.current || [];
     if (activityBootstrappedRef.current) {
       const prevMap = new Map(previousUsers.map((entry) => [entry.user_id, entry]));
@@ -173,8 +197,17 @@ export function useWorkspacePresence({
     setPresence(normalizedUsers);
   };
 
+  // Cursor and block-presence moves arrive as just the entries that changed.
+  const handlePresenceUpdate = (data) => {
+    const changed = new Map((data?.users || []).map((entry) => [entry.sid, normalizePresenceEntry(entry)]));
+    const nextUsers = (presenceRef.current || []).map((entry) => changed.get(entry.sid) || entry);
+    presenceRef.current = nextUsers;
+    setPresence(nextUsers);
+  };
+
   useSocketEvents(socket, {
     presence: handlePresence,
+    presence_update: handlePresenceUpdate,
   });
 
   useEffect(() => {
@@ -185,9 +218,7 @@ export function useWorkspacePresence({
   }, [presence, user, currentFileId]);
 
   useEffect(() => {
-    if (typeof currentFileId !== "number") return;
-    const timer = window.setTimeout(() => emitCursorPresence(currentFileId), 0);
-    return () => window.clearTimeout(timer);
+    if (typeof currentFileId === "number") emitCursorPresence(currentFileId);
   }, [currentFileId, socket]);
 
   return {

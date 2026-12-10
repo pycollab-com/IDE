@@ -85,7 +85,7 @@ export default function Landing() {
       </section>
 
       <section className="lp-mac" aria-label="PyCollab for Mac">
-        <img src={macIconUrl} alt="" width="88" height="88" />
+        <img src={macIconUrl} alt="" width="88" height="88" loading="lazy" decoding="async" />
         <div>
           <p className="lp-label">PyCollab for Mac</p>
           <h2>No Wi-Fi at the competition? Keep coding.</h2>

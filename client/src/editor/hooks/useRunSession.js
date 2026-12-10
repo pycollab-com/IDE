@@ -3,6 +3,12 @@ import { describeRunOutcome, formatRunDuration, inferPendingPrompt, normalizeTer
 
 const RUN_HISTORY_LIMIT = 12;
 const RUN_HISTORY_OUTPUT_CHAR_LIMIT = 24000;
+// Scrollback, like a terminal's: the terminal re-renders this on every frame
+// of output, so a long-running program can't grow it without bound.
+const TERMINAL_OUTPUT_CHAR_LIMIT = 100_000;
+const TRIMMED_MARKER = "… earlier output trimmed …\n";
+
+const keepTail = (text, limit) => (text.length > limit ? text.slice(-limit) : text);
 
 export function useRunSession({ setTerminalOpen, resetKey }) {
   const runnerRef = useRef(null);
@@ -67,7 +73,8 @@ export function useRunSession({ setTerminalOpen, resetKey }) {
       rawOutput.length > RUN_HISTORY_OUTPUT_CHAR_LIMIT
         ? rawOutput.slice(-RUN_HISTORY_OUTPUT_CHAR_LIMIT)
         : rawOutput;
-    const outputWasTrimmed = output.length !== rawOutput.length;
+    const outputChars = typeof meta.captureChars === "number" ? meta.captureChars : rawOutput.length;
+    const outputWasTrimmed = output.length !== outputChars;
     const outputLineCount = output ? output.split(/\r?\n/).length : 0;
     const outcome = describeRunOutcome(normalizedReturnCode);
     const historyEntry = {
@@ -80,7 +87,7 @@ export function useRunSession({ setTerminalOpen, resetKey }) {
       durationMs,
       finishedAt,
       output,
-      outputChars: rawOutput.length,
+      outputChars,
       outputLineCount,
       outputWasTrimmed,
       usedInput: Boolean(meta.usedInput),
@@ -115,10 +122,14 @@ export function useRunSession({ setTerminalOpen, resetKey }) {
     if (!text) return;
     // Update the refs once per chunk, here rather than in a state updater,
     // which React may run twice or after a run finishes and reads the capture.
-    const next = outputRef.current + text;
+    let next = outputRef.current + text;
+    if (next.length > TERMINAL_OUTPUT_CHAR_LIMIT) {
+      next = TRIMMED_MARKER + next.slice(-(TERMINAL_OUTPUT_CHAR_LIMIT - TRIMMED_MARKER.length));
+    }
     outputRef.current = next;
     if (typeof runMetaRef.current?.capture === "string") {
-      runMetaRef.current.capture += text;
+      runMetaRef.current.capture = keepTail(runMetaRef.current.capture + text, RUN_HISTORY_OUTPUT_CHAR_LIMIT);
+      runMetaRef.current.captureChars += text.length;
     }
     setOutput(next);
     const prompt = runningRef.current ? inferPendingPrompt(next) : null;
@@ -148,6 +159,7 @@ export function useRunSession({ setTerminalOpen, resetKey }) {
       startedAt: Date.now(),
       fileName: fileName || "unknown.py",
       capture: "",
+      captureChars: 0,
     };
   };
 

@@ -175,28 +175,44 @@ def startup_db_client():
     _run_db_startup_step("database initialization", _initialize_database)
 
 
+def _projects_with_pending_block_publications() -> List[int]:
+    db = database.SessionLocal()
+    try:
+        return [
+            project_id
+            for (project_id,) in (
+                db.query(models.ProjectBlockDocument.project_id)
+                .join(
+                    models.ProjectBlockOperationPublication,
+                    models.ProjectBlockOperationPublication.document_id
+                    == models.ProjectBlockDocument.id,
+                )
+                .distinct()
+                .all()
+            )
+        ]
+    finally:
+        db.close()
+
+
+def _mark_users_offline(user_ids: List[int], now) -> None:
+    db = database.SessionLocal()
+    try:
+        for user_id in user_ids:
+            _set_presence_row(db, user_id, "offline", now)
+        db.commit()
+    finally:
+        db.close()
+
+
 def start_background_tasks() -> List[asyncio.Task]:
+    # Database work runs in threads: a blocked event loop can't finish the
+    # requests holding pool connections, so waiting on the pool there deadlocks.
     async def _block_publication_reaper():
         while True:
             await asyncio.sleep(BLOCK_PUBLICATION_RETRY_SECONDS)
             try:
-                db = database.SessionLocal()
-                try:
-                    project_ids = [
-                        project_id
-                        for (project_id,) in (
-                            db.query(models.ProjectBlockDocument.project_id)
-                            .join(
-                                models.ProjectBlockOperationPublication,
-                                models.ProjectBlockOperationPublication.document_id
-                                == models.ProjectBlockDocument.id,
-                            )
-                            .distinct()
-                            .all()
-                        )
-                    ]
-                finally:
-                    db.close()
+                project_ids = await asyncio.to_thread(_projects_with_pending_block_publications)
                 for project_id in project_ids:
                     await _drain_project_block_operation_publications(project_id)
             except asyncio.CancelledError:
@@ -216,13 +232,7 @@ def start_background_tasks() -> List[asyncio.Task]:
             )
             if not stale_users:
                 continue
-            db = database.SessionLocal()
-            try:
-                for user_id in stale_users:
-                    _set_presence_row(db, user_id, "offline", now)
-                db.commit()
-            finally:
-                db.close()
+            await asyncio.to_thread(_mark_users_offline, stale_users, now)
             for user_id in stale_users:
                 await _broadcast_presence_update(user_id)
 

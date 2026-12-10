@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { FiKey, FiLock, FiLogOut, FiPlus, FiShield, FiTrash2, FiUpload, FiUser } from "react-icons/fi";
 import { startRegistration } from "@simplewebauthn/browser";
-import { GoogleLogin } from "@react-oauth/google";
+import GoogleLogin from "../components/GoogleLogin";
 import api, { HOSTED_WEB_BASE } from "../api";
 import { GOOGLE_CLIENT_ID, IS_DESKTOP_APP } from "../googleConfig";
 import { setToken } from "../auth";

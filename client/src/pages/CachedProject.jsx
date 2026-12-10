@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import CodeMirror from "@uiw/react-codemirror";
+import { dracula } from "@uiw/codemirror-theme-dracula";
 import { python } from "@codemirror/lang-python";
 import { FiChevronLeft, FiCopy, FiWifi } from "react-icons/fi";
 import { localApi } from "../api";
@@ -9,7 +10,7 @@ import PybricksBlocksEditor from "../pybricks-blocks/ui/PybricksBlocksEditor";
 import SpikeBlocksEditor from "../spike-blocks/SpikeBlocksEditor";
 import { PROJECT_TYPE_SPIKE, projectSupportsBlocks } from "../projects/projectTypes";
 
-export default function CachedProjectPage({ user, hostedOnline = false, editorTheme }) {
+export default function CachedProjectPage({ user, hostedOnline = false }) {
   const { id } = useParams();
   const navigate = useNavigate();
   const [cache, setCache] = useState(null);
@@ -187,7 +188,7 @@ export default function CachedProjectPage({ user, hostedOnline = false, editorTh
                 value={selectedFile?.content || ""}
                 height="100%"
                 extensions={[python()]}
-                theme={editorTheme}
+                theme={dracula}
                 editable={false}
                 basicSetup={{ lineNumbers: true, foldGutter: true }}
               />

@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -97,7 +97,8 @@ async def _disconnect_user_socket_sessions(
 
 
 def _project_owner_is_banned(db: Session, project: models.Project) -> bool:
-    owner = db.query(models.User).filter(models.User.id == project.owner_id).first()
+    # get() reuses the owner if this session already loaded it.
+    owner = db.get(models.User, project.owner_id)
     return bool(owner and owner.is_banned)
 
 
@@ -288,58 +289,20 @@ def _fence_admin_user_mutation(
     return admin_user, target_user
 
 
-def _block_actor_can_edit_project(
-    db: Session,
-    user_id: int,
-    project_id: int,
-    *,
-    account_incarnation: Optional[str] = None,
-    acquire_lifecycle_fence: bool = False,
-) -> bool:
-    if acquire_lifecycle_fence and not _fence_user_lifecycle(
-        db,
-        user_id,
-        require_active=True,
-        account_incarnation=account_incarnation,
-    ):
-        return False
-
-    user_query = db.query(models.User).filter(
-        models.User.id == user_id,
-        models.User.is_banned == False,
-    )
-    if account_incarnation is not None:
-        user_query = user_query.filter(
-            models.User.account_incarnation == account_incarnation
-        )
-    user = user_query.first()
-    if user is None:
-        return False
-
-    project = db.query(models.Project).filter(models.Project.id == project_id).first()
-    if project is None:
-        return False
-    if _project_owner_is_banned(db, project):
-        return False
-    if project.owner_id == user_id:
-        return True
-    return (
-        db.query(models.ProjectCollaborator)
-        .filter(
-            models.ProjectCollaborator.project_id == project_id,
-            models.ProjectCollaborator.user_id == user_id,
-        )
-        .first()
-        is not None
-    )
-
-
 def _get_project_socket_session(
     sid: str,
     project_id: int,
     *,
     require_edit: bool = False,
 ) -> Optional[Dict[str, Any]]:
+    """The socket's session if it may still act on the project.
+
+    Access is checked against the database once, on connect. Every change that
+    takes it away revokes live sessions instead of being re-checked per event:
+    bans, deletions and demotions (`_revoke_user_socket_sessions`), removed
+    collaborators, projects made private or whose owner is banned
+    (`_disconnect_project_socket_sessions`), and deleted projects (retirement).
+    """
     if project_id in _retiring_project_ids:
         return None
     session = _sid_info.get(sid)
@@ -349,21 +312,32 @@ def _get_project_socket_session(
         return None
     if require_edit and not session.get("can_edit"):
         return None
-
-    # Re-check the account and its project access on every event, so bans,
-    # deletions and removed collaborators take effect on live sockets.
-    account_incarnation = session.get("account_incarnation")
-    user_id = session.get("user_id")
-    if not isinstance(user_id, int) or not isinstance(account_incarnation, str):
-        return None
-    if require_edit:
-        authorized = _user_can_edit_project(user_id, project_id, account_incarnation)
-    else:
-        authorized = _user_can_access_project(user_id, project_id, account_incarnation)
-    if not authorized:
-        session["can_edit"] = False
-        return None
     return session
+
+
+def _revoke_project_socket_sessions(
+    project_ids: Iterable[int],
+    should_revoke: Callable[[Dict[str, Any]], bool],
+) -> List[str]:
+    project_ids = set(project_ids)
+    revoked = []
+    for sid, session in _sid_info.items():
+        if session.get("project_id") in project_ids and should_revoke(session):
+            session["can_edit"] = False
+            session["is_banned"] = True
+            revoked.append(sid)
+    return revoked
+
+
+async def _disconnect_project_socket_sessions(
+    project_ids: Iterable[int],
+    should_revoke: Callable[[Dict[str, Any]], bool],
+) -> None:
+    for sid in _revoke_project_socket_sessions(project_ids, should_revoke):
+        try:
+            await sio.disconnect(sid)
+        except Exception:
+            logger.warning("Failed to disconnect revoked project socket sid=%s", sid)
 
 
 def _project_socket_session_is_current(
@@ -461,84 +435,6 @@ async def _get_user_from_token(token: str):
         return auth.get_current_user(token=token, db=db)
     except Exception:
         return None
-    finally:
-        db.close()
-
-
-def _user_can_access_project(
-    user_id: int,
-    project_id: int,
-    account_incarnation: Optional[str] = None,
-) -> bool:
-    db = database.SessionLocal()
-    try:
-        user_query = db.query(models.User).filter(
-            models.User.id == user_id,
-            models.User.is_banned == False,
-        )
-        if account_incarnation is not None:
-            user_query = user_query.filter(
-                models.User.account_incarnation == account_incarnation
-            )
-        user = user_query.first()
-        if user is None:
-            return False
-        project = db.query(models.Project).filter(models.Project.id == project_id).first()
-        if not project:
-            return False
-        if _project_owner_is_banned(db, project):
-            return False
-        if project.owner_id == user_id:
-            return True
-        collab = (
-            db.query(models.ProjectCollaborator)
-            .filter(
-                models.ProjectCollaborator.project_id == project_id,
-                models.ProjectCollaborator.user_id == user_id,
-            )
-            .first()
-        )
-        if collab:
-            return True
-        return bool(project.is_public)
-    finally:
-        db.close()
-
-
-def _user_can_edit_project(
-    user_id: int,
-    project_id: int,
-    account_incarnation: Optional[str] = None,
-) -> bool:
-    db = database.SessionLocal()
-    try:
-        user_query = db.query(models.User).filter(
-            models.User.id == user_id,
-            models.User.is_banned == False,
-        )
-        if account_incarnation is not None:
-            user_query = user_query.filter(
-                models.User.account_incarnation == account_incarnation
-            )
-        user = user_query.first()
-        if user is None:
-            return False
-        project = db.query(models.Project).filter(models.Project.id == project_id).first()
-        if not project:
-            return False
-        if _project_owner_is_banned(db, project):
-            return False
-        if project.owner_id == user_id:
-            return True
-        collab = (
-            db.query(models.ProjectCollaborator)
-            .filter(
-                models.ProjectCollaborator.project_id == project_id,
-                models.ProjectCollaborator.user_id == user_id,
-            )
-            .first()
-        )
-        return collab is not None
     finally:
         db.close()
 

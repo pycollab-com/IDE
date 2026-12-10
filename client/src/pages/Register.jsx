@@ -3,7 +3,7 @@ import { Link, useLocation } from "react-router-dom";
 import api from "../api";
 import { clearAttribution, markRegisterView, signupAttribution } from "../analytics";
 import { FiUser, FiArrowRight } from "react-icons/fi";
-import { GoogleLogin } from "@react-oauth/google";
+import GoogleLogin from "../components/GoogleLogin";
 import { GOOGLE_CLIENT_ID, IS_DESKTOP_APP } from "../googleConfig";
 import {
   clearGoogleSignupPayload,

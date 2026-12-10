@@ -1,6 +1,9 @@
+import { STDERR, STDOUT, attachOutputRingBuffer, writeOutput } from "../runtime/outputRingBuffer";
+
 // Stop and timeouts are driven by the main thread writing to the shared
 // interrupt buffer: this worker is busy inside Python while a run is active and
-// cannot service messages until it finishes.
+// cannot service messages until it finishes. Program output goes back the same
+// way, through a shared ring the page drains once per frame.
 const CONTROL_READ = 0;
 const CONTROL_WRITE = 1;
 const CONTROL_CLOSED = 2;
@@ -8,10 +11,12 @@ const CONTROL_CLOSED = 2;
 let pyodide = null;
 let runtimeConfig = null;
 let interruptBuffer = null;
+let outputRing = null;
 let stdinControl = null;
 let stdinData = null;
 let running = false;
 let pyodideImportToPackage = new Map();
+let packageIndexLoad = null;
 const FALLBACK_IMPORT_PACKAGE_ALIASES = new Map([
   ["pil", "pillow"],
   ["sklearn", "scikit-learn"],
@@ -23,13 +28,14 @@ function post(type, payload = {}) {
   self.postMessage({ type, ...payload });
 }
 
-// Pyodide hands raw output over one UTF-8 byte at a time, so decode it as a
-// stream or multi-byte characters (é, emoji) come out garbled.
-function byteStream(type) {
-  const decoder = new TextDecoder();
-  return (byte) => {
-    const text = decoder.decode(new Uint8Array([byte]), { stream: true });
-    if (text) post(type, { data: text });
+const stopRequested = () => Atomics.load(interruptBuffer, 0) !== 0;
+
+function outputWriter(stream) {
+  return {
+    write(buffer) {
+      writeOutput(outputRing, stream, buffer, stopRequested);
+      return buffer.length;
+    },
   };
 }
 
@@ -375,6 +381,11 @@ async function enforcePackagePolicy(files, allowedPackages) {
   const packagesToLoad = [];
   const seenPackages = new Set();
 
+  if (requiredModules.length) {
+    // Only programs importing third-party packages need the index.
+    packageIndexLoad ??= hydratePyodidePackageIndex(runtimeConfig.base);
+    await packageIndexLoad;
+  }
   for (const moduleName of requiredModules) {
     const packageName = resolvePyodidePackageForModule(moduleName);
     const isAllowed =
@@ -407,19 +418,6 @@ async function enforcePackagePolicy(files, allowedPackages) {
 }
 
 async function patchMicropipInstall(allowedPackages) {
-  if (!(allowedPackages instanceof Set) || allowedPackages.size === 0) {
-    await pyodide.runPythonAsync(`
-try:
-    import micropip
-except Exception:
-    micropip = None
-
-if micropip is not None and hasattr(micropip, "__pycollab_orig_install__"):
-    micropip.install = micropip.__pycollab_orig_install__
-    `);
-    return;
-  }
-
   pyodide.globals.set("__pycollab_allowed_packages_json", JSON.stringify([...allowedPackages]));
   try {
     await pyodide.runPythonAsync(`
@@ -542,10 +540,17 @@ async function loadRuntime(config, buffers) {
     pyodide_base_url: String(config?.pyodide_base_url || "").trim(),
     allowed_packages: Array.isArray(config?.allowed_packages) ? config.allowed_packages : [],
   };
-  if (!buffers?.interrupt || !buffers?.stdinControl || !buffers?.stdinData) {
+  if (
+    !buffers?.interrupt ||
+    !buffers?.stdinControl ||
+    !buffers?.stdinData ||
+    !buffers?.outputControl ||
+    !buffers?.outputData
+  ) {
     throw new Error("Missing shared runtime buffers.");
   }
   interruptBuffer = new Int32Array(buffers.interrupt);
+  outputRing = attachOutputRingBuffer({ controlBuffer: buffers.outputControl, dataBuffer: buffers.outputData });
   stdinControl = new Int32Array(buffers.stdinControl);
   stdinData = new Uint8Array(buffers.stdinData);
 
@@ -562,17 +567,20 @@ async function loadRuntime(config, buffers) {
     importScripts(resolveAbsoluteUrl("pyodide.js", absoluteBase));
   }
 
+  runtimeConfig.base = absoluteBase;
   pyodide = await self.loadPyodide({ indexURL: absoluteBase });
-  await hydratePyodidePackageIndex(absoluteBase);
-  pyodide.setStdout({ raw: byteStream("STDOUT") });
-  pyodide.setStderr({ raw: byteStream("STDERR") });
+  pyodide.setStdout(outputWriter(STDOUT));
+  pyodide.setStderr(outputWriter(STDERR));
   pyodide.setStdin({
     read(buffer) {
       return readStdin(buffer);
     },
   });
   pyodide.setInterruptBuffer(interruptBuffer);
-  await patchMicropipInstall(new Set(runtimeConfig.allowed_packages.map((pkg) => String(pkg).toLowerCase())));
+  const allowedPackages = new Set(runtimeConfig.allowed_packages.map((pkg) => String(pkg).toLowerCase()));
+  if (allowedPackages.size) {
+    await patchMicropipInstall(allowedPackages);
+  }
 }
 
 async function handleRun(message) {

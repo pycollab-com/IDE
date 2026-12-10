@@ -1,12 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import CodeMirror from "@uiw/react-codemirror";
+import { dracula } from "@uiw/codemirror-theme-dracula";
 import { io } from "socket.io-client";
 import api, { API_BASE } from "../api";
 import { getToken } from "../auth";
 import { freezeSerializable } from "../session";
-import PybricksBlocksEditor from "../pybricks-blocks/ui/PybricksBlocksEditor";
-import SpikeBlocksEditor from "../spike-blocks/SpikeBlocksEditor";
 import { motion, AnimatePresence } from "framer-motion";
 import { FiFile, FiSidebar, FiHome, FiEye, FiAlertCircle, FiZap, FiRefreshCw, FiWifiOff } from "react-icons/fi";
 import CommandPalette from "../components/CommandPalette";
@@ -78,7 +77,11 @@ export default function EditorPage(props) {
   return reload ? null : <Editor {...props} />;
 }
 
-function Editor({ user, onLogout, editorTheme }) {
+// Blockly is large; only block projects download it.
+const PybricksBlocksEditor = lazy(() => import("../pybricks-blocks/ui/PybricksBlocksEditor"));
+const SpikeBlocksEditor = lazy(() => import("../spike-blocks/SpikeBlocksEditor"));
+
+function Editor({ user, onLogout }) {
   const { id } = useParams();
   const navigate = useNavigate();
 
@@ -598,6 +601,16 @@ function Editor({ user, onLogout, editorTheme }) {
     isPybricksProject,
     runtimeApiBase: API_BASE,
   });
+  // Stable, because CodeMirror reconfigures whenever its update listener changes.
+  const prepareRuntimeRef = useRef(codeRunner.prepareRuntime);
+  prepareRuntimeRef.current = codeRunner.prepareRuntime;
+  const handleEditorUpdate = useCallback(
+    (update) => {
+      collab.handleEditorUpdate(update);
+      if (update.focusChanged && update.view.hasFocus) prepareRuntimeRef.current();
+    },
+    [collab.handleEditorUpdate]
+  );
   const extensions = useMemo(
     () => createEditorExtensions({ isMobileViewport: layout.isMobileViewport, pythonIntelligenceExtensions }),
     [layout.isMobileViewport, pythonIntelligenceExtensions]
@@ -654,6 +667,13 @@ function Editor({ user, onLogout, editorTheme }) {
 
   const showSkeletons = skeletonDebugEnabled();
   const editorSkeletonActive = showSkeletons || projectLoading;
+  const editorCodeSkeleton = (
+    <div className="editor-code-skeleton editor-code-skeleton-inline" aria-hidden="true">
+      {Array.from({ length: 18 }).map((_, index) => (
+        <Skeleton key={index} className="skeleton-code-line" style={{ "--line-index": index }} />
+      ))}
+    </div>
+  );
   const { checkpointInspectorSnapshot, checkpointInspection } = checkpoints;
   usePageTitle(loadFailure ? loadFailure.title || "Page not found" : project?.name);
 
@@ -797,13 +817,10 @@ function Editor({ user, onLogout, editorTheme }) {
                 </div>
               )}
               {editorSkeletonActive ? (
-                <div className="editor-code-skeleton editor-code-skeleton-inline" aria-hidden="true">
-                  {Array.from({ length: 18 }).map((_, index) => (
-                    <Skeleton key={index} className="skeleton-code-line" style={{ "--line-index": index }} />
-                  ))}
-                </div>
+                editorCodeSkeleton
               ) : isBlockEditorActive ? (
-                isPybricksProject ? (
+                <Suspense fallback={editorCodeSkeleton}>
+                {isPybricksProject ? (
                   <PybricksBlocksEditor
                     blockDocument={currentBlockDocument}
                     socket={socket}
@@ -833,7 +850,8 @@ function Editor({ user, onLogout, editorTheme }) {
                     fullscreen={isSpikeFillScreenActive}
                     onRequestFullscreen={() => setSpikeBlocksFullscreen(true)}
                   />
-                )
+                )}
+                </Suspense>
               ) : (
                 // Remount per file to keep undo history and other editor state isolated between files.
                 <CodeMirror
@@ -841,10 +859,10 @@ function Editor({ user, onLogout, editorTheme }) {
                   height="100%"
                   value={currentFile?.content || ""}
                   extensions={extensions}
-                  theme={editorTheme}
+                  theme={dracula}
                   readOnly={!editorCanEdit}
                   onCreateEditor={(view) => (editorViewRef.current = view)}
-                  onUpdate={collab.handleEditorUpdate}
+                  onUpdate={handleEditorUpdate}
                   basicSetup={EDITOR_BASIC_SETUP}
                 />
               )}

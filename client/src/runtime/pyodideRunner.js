@@ -5,6 +5,7 @@ import {
   resetStdinRingBuffer,
   writeStdinRingBuffer,
 } from "./stdinRingBuffer";
+import { STDERR, createOutputRingBuffer, drainOutput } from "./outputRingBuffer";
 
 const STOP_FALLBACK_MS = 2000;
 
@@ -56,6 +57,12 @@ export class PyodideRunner {
     this.interruptBuffer = null;
     this.runWatchdog = null;
     this.forceRestarting = false;
+    this.outputRing = null;
+    this.outputDecoders = null;
+    this.outputFrame = null;
+    // Fetched up front so a boot can start downloading Pyodide straight away.
+    this.runtimeConfigLoad = this._fetchRuntimeConfig();
+    this.runtimeConfigLoad.catch(() => {});
   }
 
   _emit(name, payload) {
@@ -104,7 +111,37 @@ export class PyodideRunner {
     return response.json();
   }
 
+  // Output written before a message must reach the terminal before it.
+  _drainOutput() {
+    if (!this.outputRing) return;
+    for (const { stream, bytes } of drainOutput(this.outputRing)) {
+      const isStderr = stream === STDERR;
+      const text = this.outputDecoders[isStderr ? 1 : 0].decode(bytes, { stream: true });
+      if (text) this._emit(isStderr ? "onStderr" : "onStdout", text);
+    }
+  }
+
+  _startOutputPump() {
+    const pump = () => {
+      this._drainOutput();
+      // Hidden tabs get no animation frames; the worker waits while the ring is full.
+      this.outputFrame = document.hidden
+        ? { timeout: globalThis.setTimeout(pump, 250) }
+        : { frame: globalThis.requestAnimationFrame(pump) };
+    };
+    this._stopOutputPump();
+    pump();
+  }
+
+  _stopOutputPump() {
+    if (!this.outputFrame) return;
+    globalThis.cancelAnimationFrame(this.outputFrame.frame);
+    globalThis.clearTimeout(this.outputFrame.timeout);
+    this.outputFrame = null;
+  }
+
   _handleWorkerMessage = (event) => {
+    this._drainOutput();
     const message = event.data || {};
     const type = message.type;
 
@@ -119,8 +156,10 @@ export class PyodideRunner {
       this.running = running;
       if (running) {
         this._armRunWatchdog();
+        this._startOutputPump();
       } else {
         this._clearRunWatchdog();
+        this._stopOutputPump();
       }
       this._emit("onStatus", message);
       if (!running) {
@@ -129,11 +168,6 @@ export class PyodideRunner {
           resolve();
         }
       }
-      return;
-    }
-
-    if (type === "STDOUT") {
-      this._emit("onStdout", normalizeText(message.data, ""));
       return;
     }
 
@@ -192,6 +226,9 @@ export class PyodideRunner {
     });
 
     this.interruptBuffer = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    // Fresh per worker, so a terminated worker's last writes can't leak into the next.
+    this.outputRing = createOutputRingBuffer();
+    this.outputDecoders = [new TextDecoder(), new TextDecoder()];
     this.worker.postMessage({
       type: "BOOT",
       config: this.runtimeConfig,
@@ -199,6 +236,8 @@ export class PyodideRunner {
         interrupt: this.interruptBuffer.buffer,
         stdinControl: this.stdinRing.controlBuffer,
         stdinData: this.stdinRing.dataBuffer,
+        outputControl: this.outputRing.controlBuffer,
+        outputData: this.outputRing.dataBuffer,
       },
     });
     await readyPromise;
@@ -213,7 +252,7 @@ export class PyodideRunner {
     }
 
     this.bootPromise = (async () => {
-      this.runtimeConfig = await this._fetchRuntimeConfig();
+      this.runtimeConfig = await this.runtimeConfigLoad.catch(() => this._fetchRuntimeConfig());
       if (!this._supportsSharedStdin()) {
         throw new Error("Browser runtime requires cross-origin isolation (COOP/COEP).");
       }
@@ -272,6 +311,8 @@ export class PyodideRunner {
     if (this.forceRestarting) return;
     this.forceRestarting = true;
     this._clearRunWatchdog();
+    this._drainOutput();
+    this._stopOutputPump();
     try {
       if (emitTerminationMessage) {
         this._emit("onStderr", "[compiler] execution terminated\n");
@@ -313,6 +354,7 @@ export class PyodideRunner {
     if (this.disposed) return;
     this.disposed = true;
     this._clearRunWatchdog();
+    this._stopOutputPump();
     if (this.stdinRing) {
       closeStdinRingBuffer(this.stdinRing);
     }

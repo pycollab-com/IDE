@@ -1,0 +1,1 @@
+var e=`Letters and numbers only, up to 32 characters.`;function t(e){return e?/^[a-zA-Z0-9]*$/.test(e)?e.length>32?`Usernames can be at most 32 characters.`:``:`Usernames can only use letters and numbers (no spaces, dots or underscores).`:``}export{t as n,e as t};

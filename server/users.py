@@ -55,20 +55,8 @@ def _block_state(db: Session, viewer_id: int, other_id: int) -> str:
     return "none"
 
 
-def _serialize_user(db: Session, viewer_id: Optional[int], user: models.User) -> schemas.UserOut:
-    profile_path = user.profile_picture_path
-    links = _decode_profile_links(user.links)
-    if viewer_id:
-        blocked_by_user = (
-            db.query(models.Block)
-            .filter(
-                models.Block.blocker_id == user.id,
-                models.Block.blocked_id == viewer_id,
-            )
-            .first()
-        )
-        if blocked_by_user:
-            profile_path = None
+def _user_out(user: models.User, *, hide_picture: bool = False) -> schemas.UserOut:
+    """`hide_picture` for viewers the user has blocked."""
     return schemas.UserOut(
         id=user.id,
         username=user.username,
@@ -78,45 +66,28 @@ def _serialize_user(db: Session, viewer_id: Optional[int], user: models.User) ->
         is_banned=user.is_banned,
         bio=user.bio,
         description=user.description,
-        links=links,
-        profile_picture_path=profile_path,
+        links=_decode_profile_links(user.links),
+        profile_picture_path=None if hide_picture else user.profile_picture_path,
     )
 
 
-def _serialize_users(db: Session, viewer_id: Optional[int], users: List[models.User]) -> List[schemas.UserOut]:
-    if not viewer_id or not users:
-        return [_serialize_user(db, None, user) for user in users]
-    user_ids = [user.id for user in users]
-    blocked_by_ids = {
-        block.blocker_id
-        for block in db.query(models.Block)
-        .filter(
+def _blockers_of(db: Session, viewer_id: int, user_ids: List[int]) -> set[int]:
+    return {
+        blocker_id
+        for (blocker_id,) in db.query(models.Block.blocker_id).filter(
             models.Block.blocked_id == viewer_id,
             models.Block.blocker_id.in_(user_ids),
         )
-        .all()
     }
-    results = []
-    for user in users:
-        profile_path = user.profile_picture_path
-        links = _decode_profile_links(user.links)
-        if user.id in blocked_by_ids:
-            profile_path = None
-        results.append(
-            schemas.UserOut(
-                id=user.id,
-                username=user.username,
-                created_at=user.created_at,
-                display_name=user.display_name,
-                is_admin=user.is_admin,
-                is_banned=user.is_banned,
-                bio=user.bio,
-                description=user.description,
-                links=links,
-                profile_picture_path=profile_path,
-            )
-        )
-    return results
+
+
+def _serialize_user(db: Session, viewer_id: Optional[int], user: models.User) -> schemas.UserOut:
+    return _serialize_users(db, viewer_id, [user])[0]
+
+
+def _serialize_users(db: Session, viewer_id: Optional[int], users: List[models.User]) -> List[schemas.UserOut]:
+    blockers = _blockers_of(db, viewer_id, [user.id for user in users]) if viewer_id and users else set()
+    return [_user_out(user, hide_picture=user.id in blockers) for user in users]
 
 
 def _query_visible_user(db: Session, user_id: int) -> Optional[models.User]:

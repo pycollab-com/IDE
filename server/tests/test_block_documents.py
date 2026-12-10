@@ -3,24 +3,20 @@ import io
 import json
 import os
 import re
-import sqlite3
-import threading
 import uuid
 import zipfile
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 os.environ["DATABASE_URL"] = f"sqlite:////tmp/test_block_documents_{uuid.uuid4().hex}.db"
 
 import server.main as main_module  # noqa: E402
-import server.access as access_module  # noqa: E402
 import server.accounts as accounts_module  # noqa: E402
-import server.admin as admin_module  # noqa: E402
 import server.block_schema as block_schema_module  # noqa: E402
 import server.blocks as blocks_module  # noqa: E402
 import server.database as database_module  # noqa: E402
@@ -1837,7 +1833,7 @@ def test_block_write_rejects_non_integer_base_revision_values():
         _clear_block_state()
 
 
-def test_blocks_op_revalidates_database_edit_permission():
+def test_blocks_op_rejected_after_collaborator_removal():
     _clear_block_state()
     client = TestClient(app)
     owner_headers, _ = _register_user(client)
@@ -1873,15 +1869,11 @@ def test_blocks_op_revalidates_database_edit_permission():
         "name": collaborator["display_name"],
     }
 
-    db = SessionLocal()
-    try:
-        db.query(models.ProjectCollaborator).filter(
-            models.ProjectCollaborator.project_id == project["id"],
-            models.ProjectCollaborator.user_id == collaborator["id"],
-        ).delete(synchronize_session=False)
-        db.commit()
-    finally:
-        db.close()
+    response = client.delete(
+        f"/projects/{project['id']}/collaborators/{collaborator['id']}",
+        headers=owner_headers,
+    )
+    assert response.status_code == 200
 
     emitted = []
 
@@ -2073,463 +2065,6 @@ def test_deleting_collaboration_actor_preserves_pending_publication():
     finally:
         realtime_module.sio.emit = original_emit
         client.close()
-        _clear_block_state()
-
-
-def test_actor_deletion_waits_for_first_inflight_operation(
-    tmp_path,
-    monkeypatch,
-):
-    _clear_block_state()
-    lifecycle_engine = create_engine(
-        f"sqlite:///{tmp_path / 'actor-lifecycle.db'}",
-        connect_args={"check_same_thread": False, "timeout": 5},
-        future=True,
-    )
-    Base.metadata.create_all(bind=lifecycle_engine)
-    lifecycle_session_factory = sessionmaker(
-        autocommit=False,
-        autoflush=False,
-        bind=lifecycle_engine,
-        future=True,
-    )
-    setup_db = lifecycle_session_factory()
-    try:
-        owner = models.User(
-            username="lifecycle-owner",
-            password_hash="unused",
-            display_name="Lifecycle Owner",
-        )
-        actor = models.User(
-            username="lifecycle-actor",
-            password_hash="unused",
-            display_name="Lifecycle Actor",
-        )
-        setup_db.add_all([owner, actor])
-        setup_db.flush()
-        project = models.Project(
-            name="Lifecycle Project",
-            owner_id=owner.id,
-            project_type="spike",
-        )
-        setup_db.add(project)
-        setup_db.flush()
-        initial_workspace = '{"blocks":{"languageVersion":0,"blocks":[]}}'
-        document = models.ProjectBlockDocument(
-            project_id=project.id,
-            name="Blocks",
-            workspace_json=initial_workspace,
-            epoch=str(uuid.uuid4()),
-            revision=0,
-            base_revision=0,
-            workspace_hash=blocks_module._block_workspace_hash(initial_workspace),
-        )
-        setup_db.add(document)
-        setup_db.add(
-            models.ProjectCollaborator(
-                project_id=project.id,
-                user_id=actor.id,
-                role="editor",
-            )
-        )
-        setup_db.commit()
-        owner_id = owner.id
-        actor_id = actor.id
-        actor_incarnation = actor.account_incarnation
-        project_id = project.id
-        document_id = document.id
-        document_epoch = document.epoch
-        initial_hash = document.workspace_hash
-    finally:
-        setup_db.close()
-
-    realtime_module._sid_info["sid-first-operation"] = {
-        "user_id": actor_id,
-        "account_incarnation": actor_incarnation,
-        "is_admin": False,
-        "project_id": project_id,
-        "can_edit": True,
-        "name": "Lifecycle Actor",
-    }
-    operation_fenced = threading.Event()
-    release_operation = threading.Event()
-    deletion_started = threading.Event()
-    deletion_finished = threading.Event()
-    thread_errors = []
-    deletion_cleanup = []
-    post_commit_sql = []
-    post_commit_guard = threading.local()
-    original_socket_lifecycle_fence = (
-        access_module._fence_socket_session_lifecycle
-    )
-
-    def record_post_commit_sql(
-        _conn,
-        _cursor,
-        statement,
-        _parameters,
-        _context,
-        _executemany,
-    ):
-        if getattr(post_commit_guard, "active", False):
-            post_commit_sql.append(statement)
-
-    event.listen(
-        lifecycle_engine,
-        "before_cursor_execute",
-        record_post_commit_sql,
-    )
-
-    def operation_session_factory():
-        db = lifecycle_session_factory()
-        real_commit = db.commit
-
-        def commit_then_wait_for_deletion():
-            real_commit()
-            if not deletion_finished.wait(timeout=3):
-                raise RuntimeError("timed out waiting for post-commit deletion")
-            post_commit_guard.active = True
-
-        db.commit = commit_then_wait_for_deletion
-        return db
-
-    def pause_after_operation_fence(db, session):
-        allowed = original_socket_lifecycle_fence(db, session)
-        if allowed and session.get("user_id") == actor_id:
-            operation_fenced.set()
-            if not release_operation.wait(timeout=3):
-                raise RuntimeError("timed out releasing fenced operation")
-        return allowed
-
-    async def fake_emit(*_args, **_kwargs):
-        return None
-
-    async def skip_publication_drain(*_args, **_kwargs):
-        return 0
-
-    monkeypatch.setattr(database_module, "SessionLocal", operation_session_factory)
-    monkeypatch.setattr(
-        blocks_module,
-        "_fence_socket_session_lifecycle",
-        pause_after_operation_fence,
-    )
-    monkeypatch.setattr(realtime_module.sio, "emit", fake_emit)
-    monkeypatch.setattr(
-        blocks_module,
-        "_drain_block_operation_publications",
-        skip_publication_drain,
-    )
-
-    committed_workspace = (
-        '{"blocks":{"languageVersion":0,"blocks":[{"id":"first-write"}]}}'
-    )
-
-    def run_operation():
-        try:
-            asyncio.run(
-                blocks_module.blocks_op(
-                    "sid-first-operation",
-                    {
-                        "projectId": project_id,
-                        "documentId": document_id,
-                        "baseRev": 0,
-                        "epoch": document_epoch,
-                        "baseHash": initial_hash,
-                        "opId": "first-inflight-operation",
-                        "event": {"type": "create", "blockId": "first-write"},
-                        "workspaceJson": committed_workspace,
-                    },
-                )
-            )
-        except Exception as exc:  # pragma: no cover - asserted below
-            thread_errors.append(exc)
-
-    def delete_actor():
-        db = lifecycle_session_factory()
-        deletion_started.set()
-        try:
-            locked_actor = access_module._fence_user_for_deletion(db, actor_id)
-            if locked_actor is None:
-                raise RuntimeError("actor disappeared before deletion fence")
-            access_module._revoke_user_socket_sessions(
-                actor_id,
-                locked_actor.account_incarnation,
-            )
-            cleanup = accounts_module._delete_user_account(db, locked_actor)
-            db.commit()
-            realtime_module._clear_user_block_cleanup_caches(cleanup)
-            deletion_cleanup.append(cleanup)
-        except Exception as exc:  # pragma: no cover - asserted below
-            db.rollback()
-            thread_errors.append(exc)
-        finally:
-            db.close()
-            deletion_finished.set()
-
-    operation_thread = threading.Thread(target=run_operation)
-    deletion_thread = threading.Thread(target=delete_actor)
-    operation_thread.start()
-    assert operation_fenced.wait(timeout=2)
-    deletion_thread.start()
-    assert deletion_started.wait(timeout=1)
-    assert not deletion_finished.wait(timeout=0.1)
-    release_operation.set()
-    operation_thread.join(timeout=5)
-    deletion_thread.join(timeout=5)
-
-    try:
-        assert not operation_thread.is_alive()
-        assert not deletion_thread.is_alive()
-        assert thread_errors == []
-        assert post_commit_sql == []
-        assert len(deletion_cleanup) == 1
-        assert document_id in deletion_cleanup[0].retired_document_ids
-
-        verify_db = lifecycle_session_factory()
-        try:
-            persisted = verify_db.query(models.ProjectBlockDocument).filter(
-                models.ProjectBlockDocument.id == document_id
-            ).one()
-            assert persisted.revision == 1
-            assert persisted.base_revision == 1
-            assert persisted.workspace_json == committed_workspace
-            assert verify_db.get(models.User, actor_id) is None
-            assert verify_db.get(models.User, owner_id) is not None
-            assert verify_db.query(models.ProjectBlockOperation).filter(
-                models.ProjectBlockOperation.document_id == document_id
-            ).count() == 0
-            assert verify_db.query(models.ProjectBlockOperationTombstone).filter(
-                models.ProjectBlockOperationTombstone.document_id == document_id
-            ).count() == 0
-            assert verify_db.query(models.ProjectBlockOperationPublication).filter(
-                models.ProjectBlockOperationPublication.document_id == document_id
-            ).count() == 1
-        finally:
-            verify_db.close()
-    finally:
-        event.remove(
-            lifecycle_engine,
-            "before_cursor_execute",
-            record_post_commit_sql,
-        )
-        lifecycle_engine.dispose()
-        _clear_block_state()
-
-
-def test_deletion_first_revokes_stale_session_across_user_id_reuse(
-    tmp_path,
-    monkeypatch,
-):
-    _clear_block_state()
-    lifecycle_engine = create_engine(
-        f"sqlite:///{tmp_path / 'actor-id-reuse.db'}",
-        connect_args={"check_same_thread": False, "timeout": 5},
-        future=True,
-    )
-    Base.metadata.create_all(bind=lifecycle_engine)
-    lifecycle_session_factory = sessionmaker(
-        autocommit=False,
-        autoflush=False,
-        bind=lifecycle_engine,
-        future=True,
-    )
-    setup_db = lifecycle_session_factory()
-    try:
-        admin = models.User(
-            username="lifecycle-admin",
-            password_hash="unused",
-            display_name="Lifecycle Admin",
-            is_admin=True,
-        )
-        actor = models.User(
-            username="deleted-lifecycle-actor",
-            password_hash="unused",
-            display_name="Deleted Lifecycle Actor",
-        )
-        setup_db.add_all([admin, actor])
-        setup_db.flush()
-        project = models.Project(
-            name="ID Reuse Project",
-            owner_id=admin.id,
-            project_type="spike",
-        )
-        setup_db.add(project)
-        setup_db.flush()
-        initial_workspace = '{"blocks":{"languageVersion":0,"blocks":[]}}'
-        document = models.ProjectBlockDocument(
-            project_id=project.id,
-            name="Blocks",
-            workspace_json=initial_workspace,
-            epoch=str(uuid.uuid4()),
-            revision=0,
-            base_revision=0,
-            workspace_hash=blocks_module._block_workspace_hash(initial_workspace),
-        )
-        setup_db.add(document)
-        setup_db.add(
-            models.ProjectCollaborator(
-                project_id=project.id,
-                user_id=actor.id,
-                role="editor",
-            )
-        )
-        setup_db.commit()
-        admin_id = admin.id
-        actor_id = actor.id
-        actor_incarnation = actor.account_incarnation
-        project_id = project.id
-        document_id = document.id
-        document_epoch = document.epoch
-        initial_hash = document.workspace_hash
-    finally:
-        setup_db.close()
-
-    stale_session = {
-        "user_id": actor_id,
-        "account_incarnation": actor_incarnation,
-        "is_admin": False,
-        "project_id": project_id,
-        "can_edit": True,
-        "name": "Deleted Lifecycle Actor",
-    }
-    realtime_module._sid_info["sid-deleted-actor"] = stale_session
-    disconnected = []
-    emitted = []
-
-    async def fake_disconnect(sid, namespace=None):
-        disconnected.append((sid, namespace))
-
-    async def fake_emit(event, payload, room=None, skip_sid=None):
-        emitted.append((event, payload, room, skip_sid))
-
-    def simulate_other_worker_revocation(_user_id, _account_incarnation=None):
-        return [], []
-
-    operation_entered = threading.Event()
-    release_operation = threading.Event()
-    operation_errors = []
-    original_socket_lifecycle_fence = (
-        access_module._fence_socket_session_lifecycle
-    )
-
-    def pause_before_actor_fence(db, session):
-        if session.get("user_id") == actor_id:
-            operation_entered.set()
-            if not release_operation.wait(timeout=3):
-                raise RuntimeError("timed out releasing deletion-first operation")
-        return original_socket_lifecycle_fence(db, session)
-
-    attempted_workspace = (
-        '{"blocks":{"languageVersion":0,"blocks":'
-        '[{"id":"must-not-commit"}]}}'
-    )
-
-    def run_stale_operation():
-        try:
-            asyncio.run(
-                blocks_module.blocks_op(
-                    "sid-deleted-actor",
-                    {
-                        "projectId": project_id,
-                        "documentId": document_id,
-                        "baseRev": 0,
-                        "epoch": document_epoch,
-                        "baseHash": initial_hash,
-                        "opId": "stale-session-after-id-reuse",
-                        "event": {
-                            "type": "create",
-                            "blockId": "must-not-commit",
-                        },
-                        "workspaceJson": attempted_workspace,
-                    },
-                )
-            )
-        except Exception as exc:  # pragma: no cover - asserted below
-            operation_errors.append(exc)
-
-    monkeypatch.setattr(database_module, "SessionLocal", lifecycle_session_factory)
-    monkeypatch.setattr(realtime_module.sio, "disconnect", fake_disconnect)
-    monkeypatch.setattr(realtime_module.sio, "emit", fake_emit)
-    monkeypatch.setattr(
-        accounts_module,
-        "_revoke_user_socket_sessions",
-        simulate_other_worker_revocation,
-    )
-    monkeypatch.setattr(
-        blocks_module,
-        "_fence_socket_session_lifecycle",
-        pause_before_actor_fence,
-    )
-
-    operation_thread = threading.Thread(target=run_stale_operation)
-    operation_thread.start()
-    assert operation_entered.wait(timeout=2)
-
-    delete_db = lifecycle_session_factory()
-    try:
-        current_admin = authenticated_user(delete_db, admin_id)
-        result = asyncio.run(
-            admin_module.admin_delete_user(
-                actor_id,
-                current_user=current_admin,
-                db=delete_db,
-            )
-        )
-        assert result == {"status": "deleted"}
-    finally:
-        delete_db.close()
-
-    assert stale_session["can_edit"] is True
-    assert "is_banned" not in stale_session
-    assert disconnected == []
-
-    replacement_db = lifecycle_session_factory()
-    try:
-        replacement = models.User(
-            id=actor_id,
-            username="replacement-lifecycle-actor",
-            password_hash="unused",
-            display_name="Replacement Lifecycle Actor",
-        )
-        replacement_db.add(replacement)
-        replacement_db.flush()
-        replacement_incarnation = replacement.account_incarnation
-        replacement_db.add(
-            models.ProjectCollaborator(
-                project_id=project_id,
-                user_id=actor_id,
-                role="editor",
-            )
-        )
-        replacement_db.commit()
-    finally:
-        replacement_db.close()
-
-    assert replacement_incarnation != actor_incarnation
-    assert realtime_module._sid_info["sid-deleted-actor"] is stale_session
-    release_operation.set()
-    operation_thread.join(timeout=5)
-
-    try:
-        assert not operation_thread.is_alive()
-        assert operation_errors == []
-        assert emitted == []
-        verify_db = lifecycle_session_factory()
-        try:
-            persisted = verify_db.query(models.ProjectBlockDocument).filter(
-                models.ProjectBlockDocument.id == document_id
-            ).one()
-            assert persisted.revision == 0
-            assert verify_db.query(models.ProjectBlockOperation).filter(
-                models.ProjectBlockOperation.document_id == document_id
-            ).count() == 0
-            assert verify_db.query(models.ProjectBlockOperationTombstone).filter(
-                models.ProjectBlockOperationTombstone.document_id == document_id
-            ).count() == 0
-        finally:
-            verify_db.close()
-    finally:
-        lifecycle_engine.dispose()
         _clear_block_state()
 
 
@@ -5023,5 +4558,90 @@ def test_block_ops_reject_read_only_and_malformed_payloads():
             db.close()
     finally:
         realtime_module.sio.emit = original_emit
+        client.close()
+        _clear_block_state()
+
+
+def test_block_replay_buffer_keeps_only_what_one_replay_can_carry(monkeypatch):
+    _clear_block_state()
+    client = TestClient(app)
+    headers, user = _register_user(client)
+    project = client.post(
+        "/projects",
+        json={"name": "Replay Budget", "project_type": "spike"},
+        headers=headers,
+    ).json()
+    document = project["block_documents"][0]
+    realtime_module._sid_info["sid-budget"] = {
+        "user_id": user["id"],
+        "account_incarnation": _account_incarnation(user["id"]),
+        "is_admin": False,
+        "project_id": project["id"],
+        "can_edit": True,
+        "name": user["display_name"],
+    }
+    emitted = []
+
+    async def fake_emit(event, payload, room=None, skip_sid=None):
+        emitted.append((event, payload))
+
+    monkeypatch.setattr(realtime_module.sio, "emit", fake_emit)
+    events = [{"type": "move", "blockId": "b"}]
+    workspaces = [
+        json.dumps({"blocks": {"languageVersion": 0, "blocks": [{"id": f"b{index}", "x": index}]}})
+        for index in range(1, 6)
+    ]
+    one_op = blocks_module._block_op_replay_bytes(events, workspaces[0])
+    monkeypatch.setattr(blocks_module, "MAX_BLOCK_REPLAY_BYTES", 2 * one_op + 10)
+
+    def sync_from(revision):
+        emitted.clear()
+        asyncio.run(
+            blocks_module.blocks_sync_request(
+                "sid-budget",
+                {"projectId": project["id"], "documentId": document["id"], "fromRev": revision},
+            )
+        )
+        return [(event, [op["rev"] for op in payload.get("ops", [])]) for event, payload in emitted]
+
+    try:
+        base_hash = document["workspace_hash"]
+        for revision, workspace in enumerate(workspaces):
+            asyncio.run(
+                blocks_module.blocks_op(
+                    "sid-budget",
+                    {
+                        "projectId": project["id"],
+                        "documentId": document["id"],
+                        "baseRev": revision,
+                        "epoch": document["epoch"],
+                        "baseHash": base_hash,
+                        "opId": f"budget-{revision}",
+                        "events": events,
+                        "workspaceJson": workspace,
+                    },
+                )
+            )
+            base_hash = blocks_module._block_workspace_hash(workspace)
+
+        state = realtime_module._block_states[document["id"]]
+        assert [op.revision for op in state.ops] == [4, 5]
+        assert state.base_rev == 3
+        db = SessionLocal()
+        try:
+            assert db.get(models.ProjectBlockDocument, document["id"]).base_revision == 3
+            persisted = (
+                db.query(models.ProjectBlockOperation.revision)
+                .filter(models.ProjectBlockOperation.document_id == document["id"])
+                .order_by(models.ProjectBlockOperation.revision)
+                .all()
+            )
+            assert [revision for (revision,) in persisted] == [4, 5]
+        finally:
+            db.close()
+
+        assert sync_from(3) == [("blocks_ops", [4, 5])]
+        assert [event for event, _ in sync_from(2)] == ["blocks_snapshot"]
+    finally:
         client.close()
         _clear_block_state()

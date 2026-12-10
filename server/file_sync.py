@@ -1,13 +1,10 @@
+import asyncio
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
 from . import database, models
-from .access import (
-    _block_actor_can_edit_project,
-    _fence_socket_session_lifecycle,
-    _get_project_socket_session,
-)
+from .access import _get_project_socket_session
 from .rate_limit import _socket_rate_limited
 from .realtime import (
     _FileOp,
@@ -15,7 +12,6 @@ from .realtime import (
     _file_locks,
     _file_states,
     _normalize_cursor_presence,
-    _sid_info,
     presence,
     sio,
 )
@@ -179,8 +175,57 @@ def _ensure_file_state(db: Session, project_id: int, file_id: int) -> Optional[_
     return _file_state_from_row(pf, project_public_id)
 
 
+def _load_file_state(project_id: int, file_id: int) -> Optional[_FileSyncState]:
+    db = database.SessionLocal()
+    try:
+        return _ensure_file_state(db, project_id, file_id)
+    finally:
+        db.close()
+
+
+def _persist_file_op(project_id: int, file_id: int, base_rev: int, content: str) -> bool:
+    """Commit one accepted op. False if the row moved on without us (deleted, or written past the cache)."""
+    db = database.SessionLocal()
+    try:
+        updated = (
+            db.query(models.ProjectFile)
+            .filter(
+                models.ProjectFile.id == file_id,
+                models.ProjectFile.project_id == project_id,
+                models.ProjectFile.rev == base_rev,
+            )
+            .update(
+                {models.ProjectFile.content: content, models.ProjectFile.rev: base_rev + 1},
+                synchronize_session=False,
+            )
+        )
+        db.commit()
+        return updated == 1
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _ops_since(state: _FileSyncState, rev: int) -> List[Dict[str, Any]]:
+    return [
+        {
+            "rev": state.base_rev + index + 1,
+            "changeset": op.changeset,
+            "opId": op.op_id,
+            "userId": op.user_id,
+            "cursor": op.cursor,
+        }
+        for index, op in enumerate(state.ops[rev - state.base_rev:], start=rev - state.base_rev)
+    ]
+
+
 @sio.event
 async def file_op(sid, data):
+    """Apply one edit. The cached state is authoritative: every other writer
+    updates or clears it under the same file lock, so only the commit hits the
+    database, and it runs off the event loop."""
     if not isinstance(data, dict):
         return
     project_id = data.get("projectId")
@@ -207,121 +252,56 @@ async def file_op(sid, data):
     if not session:
         return
     user_id = int(session["user_id"])
-    state = _file_states.get(fid)
-    if not state or state.project_id != pid:
-        db = database.SessionLocal()
-        try:
-            state = _ensure_file_state(db, pid, fid)
-            if not state:
-                return
-        finally:
-            db.close()
 
     async with _file_locks.hold(fid):
         state = _file_states.get(fid)
         if not state or state.project_id != pid:
-            return
-        if _sid_info.get(sid) is not session:
+            state = await asyncio.to_thread(_load_file_state, pid, fid)
+            if not state:
+                return
+        if _get_project_socket_session(sid, pid, require_edit=True) is not session:
             return
 
-        rejection: Optional[tuple[str, Dict[str, Any]]] = None
-        mutation_db = database.SessionLocal()
-        try:
-            if not _fence_socket_session_lifecycle(mutation_db, session):
-                return
-            if not _block_actor_can_edit_project(
-                mutation_db,
-                user_id,
-                pid,
-                account_incarnation=session.get("account_incarnation"),
-            ):
-                return
-            project_file = (
-                mutation_db.query(models.ProjectFile)
-                .filter(
-                    models.ProjectFile.id == fid,
-                    models.ProjectFile.project_id == pid,
-                )
-                .first()
-            )
-            if project_file is None:
-                return
-
-            if client_rev != state.rev:
-                # Client is behind (or ahead). Send missing ops if we still have them,
-                # else send a full synchronization payload.
-                if client_rev < state.base_rev or client_rev > state.rev:
-                    rejection = (
-                        "file_sync",
-                        {
-                            "projectId": pid,
-                            "fileId": fid,
-                            "rev": state.rev,
-                            "content": state.content,
-                            "opId": op_id,
-                        },
-                    )
-                else:
-                    start_idx = client_rev - state.base_rev
-                    ops = []
-                    for idx in range(start_idx, len(state.ops)):
-                        op = state.ops[idx]
-                        ops.append(
-                            {
-                                "rev": state.base_rev + idx + 1,
-                                "changeset": op.changeset,
-                                "opId": op.op_id,
-                                "userId": op.user_id,
-                                "cursor": op.cursor,
-                            }
-                        )
-                    rejection = (
-                        "op_reject",
-                        {
-                            "projectId": pid,
-                            "fileId": fid,
-                            "expectedRev": state.rev,
-                            "opId": op_id,
-                            "ops": ops,
-                        },
-                    )
-                mutation_db.commit()
+        if client_rev != state.rev:
+            # The client is behind (or ahead): send the ops it missed while we
+            # still have them, otherwise the whole file.
+            if state.base_rev <= client_rev < state.rev:
+                event, payload = "op_reject", {
+                    "projectId": pid,
+                    "fileId": fid,
+                    "expectedRev": state.rev,
+                    "opId": op_id,
+                    "ops": _ops_since(state, client_rev),
+                }
             else:
-                next_content = _apply_changeset(state.content, changeset)
-                if next_content is None:
-                    rejection = (
-                        "file_sync",
-                        {
-                            "projectId": pid,
-                            "fileId": fid,
-                            "rev": state.rev,
-                            "content": state.content,
-                            "opId": op_id,
-                        },
-                    )
-                    mutation_db.commit()
-                else:
-                    project_file.content = next_content
-                    project_file.rev = state.rev + 1
-                    mutation_db.commit()
-        except Exception:
-            mutation_db.rollback()
-            raise
-        finally:
-            mutation_db.close()
-
-        if rejection is not None:
-            if (
-                _get_project_socket_session(
-                    sid,
-                    pid,
-                    require_edit=True,
-                )
-                is not session
-            ):
-                return
-            event, payload = rejection
+                event, payload = "file_sync", {
+                    "projectId": pid,
+                    "fileId": fid,
+                    "rev": state.rev,
+                    "content": state.content,
+                    "opId": op_id,
+                }
             await sio.emit(event, payload, room=sid)
+            return
+
+        next_content = _apply_changeset(state.content, changeset)
+        if next_content is None:
+            await sio.emit(
+                "file_sync",
+                {"projectId": pid, "fileId": fid, "rev": state.rev, "content": state.content, "opId": op_id},
+                room=sid,
+            )
+            return
+
+        if not await asyncio.to_thread(_persist_file_op, pid, fid, state.rev, next_content):
+            _file_states.pop(fid, None)
+            state = await asyncio.to_thread(_load_file_state, pid, fid)
+            if state and _get_project_socket_session(sid, pid, require_edit=True) is session:
+                await sio.emit(
+                    "file_sync",
+                    {"projectId": pid, "fileId": fid, "rev": state.rev, "content": state.content, "opId": op_id},
+                    room=sid,
+                )
             return
 
         state.content = next_content
@@ -368,17 +348,13 @@ async def sync_file(sid, data):
     if not session:
         return
 
-    db = database.SessionLocal()
-    try:
-        state = _ensure_file_state(db, pid, fid)
-        if not state:
-            return
-    finally:
-        db.close()
-
     async with _file_locks.hold(fid):
         state = _file_states.get(fid)
         if not state or state.project_id != pid:
+            state = await asyncio.to_thread(_load_file_state, pid, fid)
+            if not state:
+                return
+        if _get_project_socket_session(sid, pid) is not session:
             return
 
         if from_rev_int is None or from_rev_int < state.base_rev or from_rev_int > state.rev:
@@ -393,17 +369,8 @@ async def sync_file(sid, data):
             await sio.emit("file_ops", {"projectId": pid, "fileId": fid, "rev": state.rev, "ops": []}, room=sid)
             return
 
-        start_idx = from_rev_int - state.base_rev
-        ops = []
-        for idx in range(start_idx, len(state.ops)):
-            op = state.ops[idx]
-            ops.append(
-                {
-                    "rev": state.base_rev + idx + 1,
-                    "changeset": op.changeset,
-                    "opId": op.op_id,
-                    "userId": op.user_id,
-                    "cursor": op.cursor,
-                }
-            )
-        await sio.emit("file_ops", {"projectId": pid, "fileId": fid, "rev": state.rev, "ops": ops}, room=sid)
+        await sio.emit(
+            "file_ops",
+            {"projectId": pid, "fileId": fid, "rev": state.rev, "ops": _ops_since(state, from_rev_int)},
+            room=sid,
+        )

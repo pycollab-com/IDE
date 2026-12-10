@@ -6,6 +6,8 @@ import { getDesktopAuthBridge } from "./utils/desktopAuthBridge";
 
 const FIRST_TOUCH_KEY = "pycollab:firstTouch";
 const VISIT_KEY = "pycollab:visitId";
+// Set by index.html when it sends a signed-out visit to / on to /welcome.
+const REDIRECTED_ENTRY_KEY = "pycollab:redirectedEntry";
 const MAX_ERRORS_PER_PAGE = 5;
 
 // Storage can be blocked (private modes, strict cookie settings), and then even
@@ -54,12 +56,12 @@ export const browserContext = () => ({
   locale: (navigator.language || "").slice(0, 16) || null,
 });
 
-const currentTouch = () => {
+const currentTouch = (redirectedEntry) => {
   const url = new URL(window.location.href);
   const params = url.searchParams;
   return {
-    landing_path: url.pathname,
-    referrer: document.referrer || null,
+    landing_path: redirectedEntry?.path ?? url.pathname,
+    referrer: (redirectedEntry ? redirectedEntry.referrer : document.referrer) || null,
     utm_source: params.get("utm_source"),
     utm_medium: params.get("utm_medium"),
     utm_campaign: params.get("utm_campaign"),
@@ -70,12 +72,15 @@ const currentTouch = () => {
 // Called once per page load: remembers where a logged-out visitor first came
 // from, and counts one visit per browser tab session.
 export function captureVisit() {
+  const redirectedEntry = readJson("sessionStorage", REDIRECTED_ENTRY_KEY);
+  storageSet("sessionStorage", REDIRECTED_ENTRY_KEY, null);
   if (getToken()) return;
-  const firstTouch = readJson("localStorage", FIRST_TOUCH_KEY) || currentTouch();
+  const touch = currentTouch(redirectedEntry);
+  const firstTouch = readJson("localStorage", FIRST_TOUCH_KEY) || touch;
   writeJson("localStorage", FIRST_TOUCH_KEY, firstTouch);
   if (storageGet("sessionStorage", VISIT_KEY) || trackingDeclined()) return;
   api
-    .post("/analytics/visits", { ...currentTouch(), ...browserContext() })
+    .post("/analytics/visits", { ...touch, ...browserContext() })
     .then((res) => {
       storageSet("sessionStorage", VISIT_KEY, res.data.id);
       if (!firstTouch.visit_id) writeJson("localStorage", FIRST_TOUCH_KEY, { ...firstTouch, visit_id: res.data.id });

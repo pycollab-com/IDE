@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import re
@@ -6,18 +7,10 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.exc import IntegrityError, OperationalError
-from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from . import database, models
-from .access import (
-    _block_actor_can_edit_project,
-    _ensure_project_access,
-    _fence_socket_session_lifecycle,
-    _get_project_socket_session,
-    _project_socket_session_is_current,
-    _socket_session_active_user,
-)
+from .access import _get_project_socket_session, _project_socket_session_is_current
 from .database import DATABASE_URL
 from .project_types import _block_workspace_starter, _project_supports_blocks
 from .rate_limit import _socket_rate_limited
@@ -282,18 +275,6 @@ def _block_outcome_after_sqlite_contention(
 
         db = database.SessionLocal()
         try:
-            if expected_session is not None and not (
-                _fence_socket_session_lifecycle(db, expected_session)
-                and _block_actor_can_edit_project(
-                    db,
-                    user_id,
-                    project_id,
-                    account_incarnation=expected_session.get(
-                        "account_incarnation"
-                    ),
-                )
-            ):
-                return None
             _block_states.pop(document_id, None)
             if expected_session is None:
                 state = _ensure_block_state(db, project_id, document_id)
@@ -418,98 +399,141 @@ def _block_ops_payload(state: _BlockSyncState, from_rev: int) -> List[Dict[str, 
     ]
 
 
-def _block_ops_fit_replay(ops: List[Dict[str, Any]]) -> bool:
-    return len(json.dumps(ops)) <= MAX_BLOCK_REPLAY_BYTES
+def _block_op_replay_bytes(events: List[Dict[str, Any]], workspace_json: str) -> int:
+    # The workspace is escaped again inside the message; events go out twice
+    # (`events` and the legacy `event`).
+    return len(json.dumps(workspace_json)) + 2 * len(json.dumps(events)) + 256
+
+
+def _block_ops_fit_replay(state: _BlockSyncState, from_rev: int) -> bool:
+    return sum(op.replay_bytes for op in state.ops if op.revision > from_rev) <= MAX_BLOCK_REPLAY_BYTES
+
+
+def _replayable_suffix(ops: List[_BlockOp]) -> List[_BlockOp]:
+    """The newest ops one replay can carry. Older ones are only ever replaced
+    by a snapshot, so they aren't kept, in memory or in the database."""
+    kept: List[_BlockOp] = []
+    budget = MAX_BLOCK_REPLAY_BYTES
+    for op in reversed(ops):
+        if len(kept) == MAX_BLOCK_OPS_BUFFER or op.replay_bytes > budget:
+            break
+        budget -= op.replay_bytes
+        kept.append(op)
+    return kept[::-1]
+
+
+def _next_block_publication(project_id: int, document_id: int) -> Optional[tuple[int, str, int, Dict[str, Any]]]:
+    """The document's oldest unsent publication as (id, epoch, revision, payload),
+    discarding any left over from an earlier epoch; None when there's nothing to send."""
+    db = database.SessionLocal()
+    try:
+        while True:
+            publication = (
+                db.query(models.ProjectBlockOperationPublication)
+                .filter(models.ProjectBlockOperationPublication.document_id == document_id)
+                .order_by(models.ProjectBlockOperationPublication.revision.asc())
+                .first()
+            )
+            if publication is None:
+                return None
+            publication_id = publication.id
+            publication_epoch = publication.epoch
+            publication_revision = publication.revision
+            publication_payload_json = publication.payload_json
+            current_document = (
+                db.query(
+                    models.ProjectBlockDocument.project_id,
+                    models.ProjectBlockDocument.epoch,
+                )
+                .filter(models.ProjectBlockDocument.id == document_id)
+                .first()
+            )
+            if (
+                current_document is None
+                or current_document.project_id != project_id
+                or current_document.epoch != publication_epoch
+            ):
+                db.query(models.ProjectBlockOperationPublication).filter(
+                    models.ProjectBlockOperationPublication.id == publication_id,
+                    models.ProjectBlockOperationPublication.document_id == document_id,
+                    models.ProjectBlockOperationPublication.epoch == publication_epoch,
+                    models.ProjectBlockOperationPublication.revision == publication_revision,
+                ).delete(synchronize_session=False)
+                db.commit()
+                logger.warning(
+                    "Discarded stale block publication document=%s epoch=%s revision=%s",
+                    document_id,
+                    publication_epoch,
+                    publication_revision,
+                )
+                continue
+            try:
+                payload = json.loads(publication_payload_json)
+            except (TypeError, ValueError, RecursionError):
+                logger.error(
+                    "Invalid block publication payload document=%s revision=%s",
+                    document_id,
+                    publication_revision,
+                )
+                return None
+            if not isinstance(payload, dict):
+                logger.error(
+                    "Invalid block publication object document=%s revision=%s",
+                    document_id,
+                    publication_revision,
+                )
+                return None
+            if (
+                payload.get("projectId") != project_id
+                or payload.get("documentId") != document_id
+                or payload.get("epoch") != publication_epoch
+                or payload.get("rev") != publication_revision
+            ):
+                logger.error(
+                    "Mismatched block publication payload document=%s revision=%s",
+                    document_id,
+                    publication_revision,
+                )
+                return None
+            return publication_id, publication_epoch, publication_revision, payload
+    finally:
+        db.close()
+
+
+def _clear_block_publication(document_id: int, publication_id: int, epoch: str, revision: int) -> bool:
+    db = database.SessionLocal()
+    try:
+        deleted = (
+            db.query(models.ProjectBlockOperationPublication)
+            .filter(
+                models.ProjectBlockOperationPublication.id == publication_id,
+                models.ProjectBlockOperationPublication.document_id == document_id,
+                models.ProjectBlockOperationPublication.epoch == epoch,
+                models.ProjectBlockOperationPublication.revision == revision,
+            )
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        return bool(deleted)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 async def _drain_block_operation_publications_under_project_lock(
     project_id: int,
     document_id: int,
 ) -> int:
+    # Database work runs in threads; only the emit happens on the event loop.
     published = 0
     async with _block_publication_locks.hold(document_id):
         while True:
-            db = database.SessionLocal()
-            try:
-                publication = (
-                    db.query(models.ProjectBlockOperationPublication)
-                    .filter(
-                        models.ProjectBlockOperationPublication.document_id
-                        == document_id
-                    )
-                    .order_by(
-                        models.ProjectBlockOperationPublication.revision.asc()
-                    )
-                    .first()
-                )
-                if publication is None:
-                    return published
-                publication_id = publication.id
-                publication_epoch = publication.epoch
-                publication_revision = publication.revision
-                publication_payload_json = publication.payload_json
-                current_document = (
-                    db.query(
-                        models.ProjectBlockDocument.project_id,
-                        models.ProjectBlockDocument.epoch,
-                    )
-                    .filter(
-                        models.ProjectBlockDocument.id == document_id,
-                    )
-                    .first()
-                )
-                if (
-                    current_document is None
-                    or current_document.project_id != project_id
-                    or current_document.epoch != publication_epoch
-                ):
-                    db.query(models.ProjectBlockOperationPublication).filter(
-                        models.ProjectBlockOperationPublication.id == publication_id,
-                        models.ProjectBlockOperationPublication.document_id == document_id,
-                        models.ProjectBlockOperationPublication.epoch == publication_epoch,
-                        models.ProjectBlockOperationPublication.revision == publication_revision,
-                        models.ProjectBlockOperationPublication.payload_json
-                        == publication_payload_json,
-                    ).delete(synchronize_session=False)
-                    db.commit()
-                    logger.warning(
-                        "Discarded stale block publication document=%s epoch=%s revision=%s",
-                        document_id,
-                        publication_epoch,
-                        publication_revision,
-                    )
-                    continue
-                try:
-                    payload = json.loads(publication_payload_json)
-                except (TypeError, ValueError, RecursionError):
-                    logger.error(
-                        "Invalid block publication payload document=%s revision=%s",
-                        document_id,
-                        publication.revision,
-                    )
-                    return published
-                if not isinstance(payload, dict):
-                    logger.error(
-                        "Invalid block publication object document=%s revision=%s",
-                        document_id,
-                        publication_revision,
-                    )
-                    return published
-                if (
-                    payload.get("projectId") != project_id
-                    or payload.get("documentId") != document_id
-                    or payload.get("epoch") != publication_epoch
-                    or payload.get("rev") != publication_revision
-                ):
-                    logger.error(
-                        "Mismatched block publication payload document=%s revision=%s",
-                        document_id,
-                        publication_revision,
-                    )
-                    return published
-            finally:
-                db.close()
-
+            publication = await asyncio.to_thread(_next_block_publication, project_id, document_id)
+            if publication is None:
+                return published
+            publication_id, epoch, revision, payload = publication
             try:
                 await sio.emit(
                     "blocks_op",
@@ -520,37 +544,19 @@ async def _drain_block_operation_publications_under_project_lock(
                 logger.exception(
                     "Failed to publish committed block operation document=%s revision=%s",
                     document_id,
-                    payload.get("rev"),
+                    revision,
                 )
                 return published
-
-            db = database.SessionLocal()
             try:
-                deleted = (
-                    db.query(models.ProjectBlockOperationPublication)
-                    .filter(
-                        models.ProjectBlockOperationPublication.id == publication_id,
-                        models.ProjectBlockOperationPublication.document_id == document_id,
-                        models.ProjectBlockOperationPublication.epoch == publication_epoch,
-                        models.ProjectBlockOperationPublication.revision == publication_revision,
-                        models.ProjectBlockOperationPublication.payload_json
-                        == publication_payload_json,
-                    )
-                    .delete(synchronize_session=False)
-                )
-                db.commit()
-                if deleted:
+                if await asyncio.to_thread(_clear_block_publication, document_id, publication_id, epoch, revision):
                     published += 1
             except Exception:
-                db.rollback()
                 logger.exception(
                     "Failed to clear block publication document=%s revision=%s",
                     document_id,
-                    payload.get("rev"),
+                    revision,
                 )
                 return published
-            finally:
-                db.close()
 
 
 async def _drain_block_operation_publications(
@@ -564,10 +570,10 @@ async def _drain_block_operation_publications(
         )
 
 
-async def _drain_project_block_operation_publications(project_id: int) -> int:
+def _documents_with_pending_publications(project_id: int) -> List[int]:
     db = database.SessionLocal()
     try:
-        document_ids = [
+        return [
             document_id
             for (document_id,) in (
                 db.query(models.ProjectBlockOperationPublication.document_id)
@@ -584,6 +590,9 @@ async def _drain_project_block_operation_publications(project_id: int) -> int:
     finally:
         db.close()
 
+
+async def _drain_project_block_operation_publications(project_id: int) -> int:
+    document_ids = await asyncio.to_thread(_documents_with_pending_publications, project_id)
     published = 0
     for document_id in document_ids:
         published += await _drain_block_operation_publications(
@@ -681,6 +690,7 @@ def _ensure_block_state(
                 base_hash=operation.base_hash,
                 result_hash=operation.result_hash,
                 created_at=operation.created_at,
+                replay_bytes=_block_op_replay_bytes(events, operation.result_workspace_json),
             )
         )
 
@@ -692,7 +702,7 @@ def _ensure_block_state(
         if op.revision != revision - len(contiguous):
             break
         contiguous.append(op)
-    ops = contiguous[::-1]
+    ops = _replayable_suffix(contiguous[::-1])
     base_revision = revision - len(ops)
 
     if (
@@ -829,27 +839,12 @@ async def blocks_op(sid, data):
         return
 
     user_id = int(session["user_id"])
-    db = database.SessionLocal()
-    outcome: Optional[tuple[str, Dict[str, Any]]] = None
-    payload_hash: Optional[str] = None
-    async with _block_locks.hold(did):
+
+    def apply_operation() -> Optional[tuple[str, Dict[str, Any]]]:
+        db = database.SessionLocal()
+        outcome: Optional[tuple[str, Dict[str, Any]]] = None
+        payload_hash: Optional[str] = None
         try:
-            if not _project_socket_session_is_current(
-                sid,
-                pid,
-                user_id,
-                session,
-            ):
-                return
-            if not _fence_socket_session_lifecycle(db, session):
-                return
-            if not _block_actor_can_edit_project(
-                db,
-                user_id,
-                pid,
-                account_incarnation=session.get("account_incarnation"),
-            ):
-                return
             if not _project_socket_session_is_current(
                 sid,
                 pid,
@@ -887,6 +882,11 @@ async def blocks_op(sid, data):
 
             if not identity_valid:
                 outcome = ("blocks_snapshot", _block_snapshot_payload(state, pid, did, op_id=op_id))
+            elif client_epoch == state.epoch and client_rev == state.rev:
+                # Not a retry: a retried op is behind the revision its first
+                # attempt produced. A reused op id still trips the tombstone's
+                # unique constraint, which resolves it like a retry.
+                outcome = None
             else:
                 outcome = _block_tombstone_outcome(
                     db,
@@ -907,8 +907,7 @@ async def blocks_op(sid, data):
             elif client_base_hash != _block_hash_at_revision(state, client_rev):
                 outcome = ("blocks_snapshot", _block_snapshot_payload(state, pid, did, op_id=op_id))
             elif client_rev != state.rev:
-                missed_ops = _block_ops_payload(state, client_rev)
-                if _block_ops_fit_replay(missed_ops):
+                if _block_ops_fit_replay(state, client_rev):
                     outcome = (
                         "blocks_op_reject",
                         {
@@ -917,7 +916,7 @@ async def blocks_op(sid, data):
                             "expectedRev": state.rev,
                             "opId": op_id,
                             **_block_state_metadata(state),
-                            "ops": missed_ops,
+                            "ops": _block_ops_payload(state, client_rev),
                         },
                     )
                 else:
@@ -977,8 +976,19 @@ async def blocks_op(sid, data):
                 )
                 db.add_all([operation, tombstone, publication])
                 db.flush()
-                operation_created_at = operation.created_at
-                next_base_revision = max(state.base_rev, next_revision - MAX_BLOCK_OPS_BUFFER)
+                op = _BlockOp(
+                    op_id=op_id,
+                    user_id=user_id,
+                    revision=next_revision,
+                    events=events,
+                    workspace_json=workspace_json,
+                    base_hash=base_hash,
+                    result_hash=result_hash,
+                    created_at=operation.created_at,
+                    replay_bytes=_block_op_replay_bytes(events, workspace_json),
+                )
+                retained_ops = _replayable_suffix([*state.ops, op])
+                next_base_revision = retained_ops[0].revision - 1 if retained_ops else next_revision
                 updated = (
                     db.query(models.ProjectBlockDocument)
                     .filter(
@@ -1029,23 +1039,12 @@ async def blocks_op(sid, data):
                             models.ProjectBlockOperationTombstone.revision <= dedup_floor,
                         ).delete(synchronize_session=False)
                     db.commit()
-                    op = _BlockOp(
-                        op_id=op_id,
-                        user_id=user_id,
-                        revision=next_revision,
-                        events=events,
-                        workspace_json=workspace_json,
-                        base_hash=base_hash,
-                        result_hash=result_hash,
-                        created_at=operation_created_at,
-                    )
                     with state.snapshot_lock:
                         state.workspace_json = workspace_json
                         state.workspace_hash = result_hash
                         state.rev = next_revision
                         state.base_rev = next_base_revision
-                        state.ops.append(op)
-                        state.ops = [item for item in state.ops if item.revision > state.base_rev]
+                        state.ops = retained_ops
                     outcome = ("accepted", publication_payload)
 
             if (
@@ -1094,6 +1093,12 @@ async def blocks_op(sid, data):
             return
         finally:
             db.close()
+        return outcome
+
+    # The database work runs in a thread, holding the document's lock, so one
+    # collaborator's edit doesn't stall every other socket on the server.
+    async with _block_locks.hold(did):
+        outcome = await asyncio.to_thread(apply_operation)
 
     if not outcome:
         return
@@ -1180,29 +1185,12 @@ async def blocks_sync_request(sid, data):
     if not session:
         return
 
-    response: Optional[tuple[str, Dict[str, Any]]] = None
-    async with _block_locks.hold(did):
-        if _sid_info.get(sid) is not session:
-            return
+    def build_response() -> Optional[tuple[str, Dict[str, Any]]]:
         db = database.SessionLocal()
         previous_state = _block_states.get(did)
         reloaded_state = False
+        response: Optional[tuple[str, Dict[str, Any]]] = None
         try:
-            if not _fence_socket_session_lifecycle(db, session):
-                return
-            current_user = _socket_session_active_user(db, session)
-            if current_user is None:
-                return
-            try:
-                _ensure_project_access(
-                    db,
-                    pid,
-                    current_user,
-                    require_write=False,
-                )
-            except HTTPException:
-                return
-
             reloaded_state = True
             state = _ensure_block_state(
                 db,
@@ -1229,15 +1217,14 @@ async def blocks_sync_request(sid, data):
             ):
                 response = ("blocks_snapshot", _block_snapshot_payload(state, pid, did))
             else:
-                missed_ops = _block_ops_payload(state, from_rev_int)
-                if _block_ops_fit_replay(missed_ops):
+                if _block_ops_fit_replay(state, from_rev_int):
                     response = (
                         "blocks_ops",
                         {
                             "projectId": pid,
                             "documentId": did,
                             **_block_state_metadata(state),
-                            "ops": missed_ops,
+                            "ops": _block_ops_payload(state, from_rev_int),
                         },
                     )
                 else:
@@ -1252,6 +1239,12 @@ async def blocks_sync_request(sid, data):
             raise
         finally:
             db.close()
+        return response
+
+    async with _block_locks.hold(did):
+        if _sid_info.get(sid) is not session:
+            return
+        response = await asyncio.to_thread(build_response)
 
     if _get_project_socket_session(sid, pid) is not session:
         return

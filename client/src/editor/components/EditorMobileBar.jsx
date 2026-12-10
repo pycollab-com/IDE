@@ -11,7 +11,7 @@ export default function EditorMobileBar({
 }) {
   const { sidebarOpen, terminalOpen, setTerminalOpen } = layout;
   const { sessionChatOpen, setSessionChatOpen, unreadChatCount } = chat;
-  const { runCode, stopCode, runDisabled, runHint } = codeRunner;
+  const { prepareRuntime, runCode, stopCode, runDisabled, runHint, runQueued } = codeRunner;
 
   return (
     <div className="editor-mobile-bar" role="toolbar" aria-label="Editor actions">
@@ -36,8 +36,15 @@ export default function EditorMobileBar({
           <span>Stop</span>
         </button>
       ) : (
-        <button type="button" className="editor-mobile-tool editor-mobile-run" disabled={runDisabled} onClick={runCode} title={runHint}>
-          <FiPlay size={18} fill="currentColor" />
+        <button
+          type="button"
+          className="editor-mobile-tool editor-mobile-run"
+          disabled={runDisabled}
+          onPointerDown={prepareRuntime}
+          onClick={runCode}
+          title={runHint}
+        >
+          {runQueued ? <span className="spinner editor-run-spinner" aria-hidden="true" /> : <FiPlay size={18} fill="currentColor" />}
           <span>Run</span>
         </button>
       )}

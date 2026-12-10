@@ -556,7 +556,7 @@ function createSignatureExtension(service, getProjectState) {
     }
 
     async query() {
-      if (this.view.composing) {
+      if (this.view.composing || !editorHasActiveFocus(this.view)) {
         this.hide();
         return;
       }
@@ -682,14 +682,18 @@ export function usePythonIntelligence({ files, currentFile, isPybricksProject, r
 
   const service = useMemo(() => new PythonIntelligenceService({ runtimeApiBase }), [runtimeApiBase]);
 
-  useEffect(() => {
-    service.init().catch(() => {});
-    return () => service.dispose();
-  }, [service]);
+  useEffect(() => () => service.dispose(), [service]);
 
   const extensions = useMemo(() => {
     const getProjectState = () => projectStateRef.current;
     return [
+      // The analyzer is a whole Pyodide plus Jedi: boot it when someone starts
+      // working in the editor, not for every visit.
+      EditorView.domEventHandlers({
+        focus: () => {
+          service.init().catch(() => {});
+        },
+      }),
       createCompletionKeymap(),
       autocompletion({
         override: [createCompletionSource(service, getProjectState)],
