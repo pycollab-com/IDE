@@ -11,7 +11,7 @@ os.environ["DATABASE_URL"] = "sqlite://"
 from server import auth, models  # noqa: E402
 from server.database import Base  # noqa: E402
 from server.main import app  # noqa: E402
-import server.main as main  # noqa: E402
+from server import google_oauth  # noqa: E402
 
 
 engine = create_engine(
@@ -76,7 +76,7 @@ def test_google_start_authenticates_existing_google_sub(client, db, monkeypatch)
     db.refresh(user)
 
     monkeypatch.setattr(
-        main.google_oauth,
+        google_oauth,
         "verify_google_id_token",
         lambda *_: _claims(email="existing@example.com"),
     )
@@ -92,7 +92,7 @@ def test_google_start_authenticates_existing_google_sub(client, db, monkeypatch)
 
 def test_google_start_returns_needs_profile_for_new_user(client, monkeypatch):
     monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "test-google-client")
-    monkeypatch.setattr(main.google_oauth, "verify_google_id_token", lambda *_: _claims(sub="new-sub", email="new@example.com"))
+    monkeypatch.setattr(google_oauth, "verify_google_id_token", lambda *_: _claims(sub="new-sub", email="new@example.com"))
 
     res = client.post("/auth/google/start", json={"id_token": "fake-google-token"})
     assert res.status_code == 200
@@ -172,7 +172,7 @@ def test_google_start_rejects_existing_email_not_linked_to_google_sub(client, db
     db.refresh(user)
 
     monkeypatch.setattr(
-        main.google_oauth,
+        google_oauth,
         "verify_google_id_token",
         lambda *_: _claims(sub="google-sub-email-link", email="emaillink@example.com"),
     )
@@ -187,7 +187,7 @@ def test_google_start_rejects_existing_email_not_linked_to_google_sub(client, db
 def test_google_start_rejects_unverified_email(client, monkeypatch):
     monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "test-google-client")
     monkeypatch.setattr(
-        main.google_oauth,
+        google_oauth,
         "verify_google_id_token",
         lambda *_: _claims(sub="google-sub-unverified", email="unverified@example.com", verified=False),
     )
@@ -203,7 +203,7 @@ def test_google_start_rejects_invalid_token(client, monkeypatch):
     def _raise(*_):
         raise ValueError("Invalid Google token")
 
-    monkeypatch.setattr(main.google_oauth, "verify_google_id_token", _raise)
+    monkeypatch.setattr(google_oauth, "verify_google_id_token", _raise)
     res = client.post("/auth/google/start", json={"id_token": "bad-token"})
     assert res.status_code == 400
     assert "Invalid Google token" in res.json()["detail"]
@@ -234,7 +234,7 @@ def test_update_me_rejects_direct_email_set(client, db):
     db.commit()
     db.refresh(user_a)
 
-    token = auth.create_access_token({"sub": user_a.id})
+    token = auth.create_user_access_token(user_a)
     res = client.patch(
         "/users/me",
         json={"email": "userb@example.com"},
@@ -256,11 +256,11 @@ def test_verify_email_with_google_updates_email_and_google_sub(client, db, monke
     db.refresh(user)
 
     monkeypatch.setattr(
-        main.google_oauth,
+        google_oauth,
         "verify_google_id_token",
         lambda *_: _claims(sub="google-sub-verify", email="verified@example.com"),
     )
-    token = auth.create_access_token({"sub": user.id})
+    token = auth.create_user_access_token(user)
     res = client.post(
         "/users/me/email/verify/google",
         json={"id_token": "fake-google-token"},
@@ -299,11 +299,11 @@ def test_verify_email_with_google_rejects_taken_email(client, db, monkeypatch):
     db.refresh(another)
 
     monkeypatch.setattr(
-        main.google_oauth,
+        google_oauth,
         "verify_google_id_token",
         lambda *_: _claims(sub="google-sub-another", email="taken@example.com"),
     )
-    token = auth.create_access_token({"sub": another.id})
+    token = auth.create_user_access_token(another)
     res = client.post(
         "/users/me/email/verify/google",
         json={"id_token": "fake-google-token"},
@@ -326,7 +326,7 @@ def test_update_me_removing_email_clears_google_linkage(client, db):
     db.commit()
     db.refresh(user)
 
-    token = auth.create_access_token({"sub": user.id})
+    token = auth.create_user_access_token(user)
     res = client.patch(
         "/users/me",
         json={"email": ""},
@@ -342,3 +342,29 @@ def test_update_me_removing_email_clears_google_linkage(client, db):
     assert refreshed.email is None
     assert refreshed.email_verified is False
     assert refreshed.google_sub is None
+
+
+def test_update_me_removing_email_keeps_google_link_for_google_only_account(client, db):
+    user = models.User(
+        username="googleonly",
+        email="only@example.com",
+        email_verified=True,
+        google_sub="google-sub-only",
+        password_hash=auth.get_password_hash("random-unknown-password"),
+        password_set=False,
+        display_name="Google Only",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    res = client.patch(
+        "/users/me",
+        json={"email": ""},
+        headers=_auth_header(auth.create_user_access_token(user)),
+    )
+    assert res.status_code == 200
+    assert res.json()["email"] is None
+    assert res.json()["has_google"] is True
+    db.refresh(user)
+    assert user.google_sub == "google-sub-only"

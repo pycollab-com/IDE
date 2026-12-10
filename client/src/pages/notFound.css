@@ -1,0 +1,175 @@
+/* 404 page (NotFound.jsx) */
+.nf {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  position: relative;
+  z-index: 1;
+}
+
+.nf-panel {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: clamp(var(--space-6), 8vw, var(--space-7));
+  background: linear-gradient(135deg, var(--primary) 0%, var(--secondary) 100%);
+  color: #121113;
+}
+
+.nf-shape {
+  position: absolute;
+  pointer-events: none;
+}
+
+.nf-shape-circle {
+  top: -50px;
+  right: -50px;
+  width: 200px;
+  height: 200px;
+  border-radius: 50%;
+  background: rgba(18, 17, 19, 0.08);
+}
+
+.nf-shape-square {
+  bottom: -30px;
+  left: -30px;
+  width: 150px;
+  height: 150px;
+  border-radius: var(--radius);
+  background: rgba(247, 247, 242, 0.12);
+  transform: rotate(12deg);
+}
+
+.nf-copy {
+  position: relative;
+  z-index: 1;
+  max-width: 580px;
+}
+
+.nf-code-number {
+  margin-bottom: var(--space-6);
+  font-size: clamp(6rem, 12vw, 9.5rem);
+  font-weight: 800;
+  line-height: 0.9;
+  letter-spacing: -0.05em;
+}
+
+.nf-title {
+  margin: 0 0 var(--space-5);
+  font-size: clamp(1.85rem, 4.2vw, 2.75rem);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.nf-text {
+  margin: 0 0 var(--space-6);
+  font-size: var(--text-lg);
+  line-height: 1.7;
+  opacity: 0.85;
+}
+
+.btn.nf-button {
+  min-width: 200px;
+  background: #121113;
+  color: #f7f7f2;
+  border-color: rgba(18, 17, 19, 0.3);
+}
+
+.btn.nf-button:hover {
+  background: #222024;
+}
+
+.nf-side {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-7);
+  background: var(--bg-color);
+}
+
+.nf-glow {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 80%;
+  height: 60%;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(circle, rgba(137, 152, 120, 0.08) 0%, transparent 70%);
+  filter: blur(40px);
+  pointer-events: none;
+}
+
+.nf-snippet {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 440px;
+  margin: 0;
+  font-family: var(--font-mono);
+  /* Code never wraps mid-line; it shrinks with the panel and scrolls if it must. */
+  font-size: clamp(var(--text-xs), 1.15vw, var(--text-base));
+  line-height: 1.9;
+  color: var(--text-color);
+  opacity: 0.7;
+  white-space: pre;
+  overflow-x: auto;
+  user-select: none;
+}
+
+.nf-keyword {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.nf-string {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.nf-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.1em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--primary);
+  animation: nf-blink 1.06s steps(1) infinite;
+}
+
+@keyframes nf-blink {
+  50% { opacity: 0; }
+}
+
+.nf-icon {
+  position: absolute;
+  right: var(--space-7);
+  bottom: var(--space-7);
+  width: 72px;
+  height: 72px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius);
+  background: rgba(137, 152, 120, 0.12);
+  color: var(--primary);
+  opacity: 0.7;
+  box-shadow: 0 4px 16px rgba(137, 152, 120, 0.15);
+}
+
+@media (max-width: 900px) {
+  .nf {
+    grid-template-columns: 1fr;
+  }
+
+  .nf-side {
+    padding: var(--space-6) var(--space-5);
+  }
+
+  .nf-icon {
+    display: none;
+  }
+}

@@ -1,0 +1,42 @@
+.fq {
+  display: grid;
+}
+
+.fq-item {
+  border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+}
+
+.fq-item summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 24px;
+  padding: 22px 0;
+  font-size: 1.12rem;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+.fq-item summary::-webkit-details-marker {
+  display: none;
+}
+
+.fq-item summary::after {
+  content: "+";
+  font-size: 1.5rem;
+  font-weight: 300;
+  opacity: 0.6;
+  transition: transform 0.2s ease;
+}
+
+.fq-item[open] summary::after {
+  transform: rotate(45deg);
+}
+
+.fq-item p {
+  margin: -6px 0 24px;
+  max-width: 62ch;
+  line-height: 1.65;
+  opacity: 0.72;
+}

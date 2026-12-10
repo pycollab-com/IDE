@@ -7,7 +7,6 @@ import {
 const DEFAULT_STATE = Object.freeze({
   token: null,
   user: null,
-  theme: "dark",
   adminTokenBackup: null,
   impersonatorToken: false,
   hostedProjectsCache: [],
@@ -30,7 +29,6 @@ const sanitizeState = (value) => {
   return {
     token: sanitizeString(next.token),
     user: next.user && typeof next.user === "object" ? next.user : null,
-    theme: next.theme === "light" ? "light" : "dark",
     adminTokenBackup: sanitizeString(next.adminTokenBackup),
     impersonatorToken: Boolean(next.impersonatorToken),
     hostedProjectsCache: Array.isArray(next.hostedProjectsCache) ? next.hostedProjectsCache : [],
@@ -104,13 +102,4 @@ export function resetPersistentState() {
     }
   });
   return memoryState;
-}
-
-export function getStoredTheme() {
-  return memoryState.theme || "dark";
-}
-
-export function setStoredTheme(theme) {
-  patchPersistentState({ theme });
-  return theme;
 }

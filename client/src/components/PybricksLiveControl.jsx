@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import Modal from "./Modal";
 import {
   FiArrowDown,
   FiArrowLeft,
@@ -58,6 +58,8 @@ function loadConfig(storageKey) {
 export default function PybricksLiveControl({
   projectId,
   hubType,
+  hubPorts,
+  telemetryAvailable,
   connected,
   running,
   active,
@@ -77,6 +79,16 @@ export default function PybricksLiveControl({
   const lastCommandRef = useRef("x");
   const stageRef = useRef(null);
   const ports = useMemo(() => getHubPortNames(hubType), [hubType]);
+  const detectedMotorPorts = useMemo(
+    () =>
+      telemetryAvailable
+        ? (Array.isArray(hubPorts) ? hubPorts : [])
+            .filter((port) => port?.kind === "motor" && port?.motorClass !== "dc")
+            .map((port) => port.port)
+            .filter((port) => ports.includes(port))
+        : [],
+    [hubPorts, ports, telemetryAvailable],
+  );
 
   useEffect(() => {
     setConfig(loadConfig(storageKey));
@@ -85,6 +97,16 @@ export default function PybricksLiveControl({
   useEffect(() => {
     if (active || ports.length < 2) return;
     setConfig((current) => {
+      if (detectedMotorPorts.length >= 2) {
+        if (detectedMotorPorts.includes(current.leftPort) && detectedMotorPorts.includes(current.rightPort)) {
+          return current;
+        }
+        return normalizeLiveControlConfig({
+          ...current,
+          leftPort: detectedMotorPorts[0],
+          rightPort: detectedMotorPorts[1],
+        });
+      }
       if (ports.includes(current.leftPort) && ports.includes(current.rightPort)) return current;
       return normalizeLiveControlConfig({
         ...current,
@@ -92,7 +114,7 @@ export default function PybricksLiveControl({
         rightPort: ports[1],
       });
     });
-  }, [active, ports]);
+  }, [active, detectedMotorPorts, ports]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -213,6 +235,21 @@ export default function PybricksLiveControl({
 
   const start = async () => {
     setError("");
+    if (telemetryAvailable && detectedMotorPorts.length < 2) {
+      setError(
+        detectedMotorPorts.length === 1
+          ? `Drive mode needs two motors. Only port ${detectedMotorPorts[0]} has a motor.`
+          : "Drive mode needs two motors, but no motors were detected.",
+      );
+      return;
+    }
+    if (
+      telemetryAvailable &&
+      (!detectedMotorPorts.includes(config.leftPort) || !detectedMotorPorts.includes(config.rightPort))
+    ) {
+      setError("Select two ports that currently have motors connected.");
+      return;
+    }
     setStarting(true);
     try {
       await onStart(normalizeLiveControlConfig(config));
@@ -254,209 +291,196 @@ export default function PybricksLiveControl({
         {active ? "Driving" : "Drive"}
       </button>
 
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            className="modal-overlay"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setOpen(false)}
-          >
-            <motion.div
-              className="panel modal-card pybricks-drive-modal"
-              initial={{ opacity: 0, y: 12, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 12, scale: 0.98 }}
-              onClick={(event) => event.stopPropagation()}
-            >
-              <div className="pybricks-drive-header">
-                <div>
-                  <div className="pybricks-drive-kicker">Live hub input</div>
-                  <div className="panel-title">Drive your robot</div>
-                  <div className="muted">Set up the drive motors, start the controller, then hold WASD or the arrow keys to move.</div>
-                </div>
-                <button className="icon-btn" type="button" onClick={() => setOpen(false)} title="Close live control">
-                  <FiX />
+      <Modal
+        open={open}
+        onClose={() => setOpen(false)}
+        label="Drive your robot"
+        className="panel modal-card pybricks-drive-modal"
+      >
+        <div className="pybricks-drive-header">
+          <div>
+            <div className="pybricks-drive-kicker">Live hub input</div>
+            <div className="panel-title">Drive your robot</div>
+            <div className="muted">Set up the drive motors, start the controller, then hold WASD or the arrow keys to move.</div>
+          </div>
+          <button className="icon-btn" type="button" onClick={() => setOpen(false)} title="Close live control">
+            <FiX />
+          </button>
+        </div>
+
+        <div className="pybricks-drive-body">
+          <section className="pybricks-drive-stage" data-state={stageState} ref={stageRef} tabIndex={-1}>
+            <div className="pybricks-drive-statusbar">
+              <span className="pybricks-drive-state">
+                <span className="pybricks-drive-dot" />
+                {stageStateLabel}
+              </span>
+              <span className="pybricks-drive-speed-tag">{config.speed}°/s</span>
+            </div>
+
+            <div className="pybricks-drive-pad" aria-label="Live movement controls">
+              {DRIVE_KEYS.map(({ command, label, kbd, Icon }) => (
+                <button
+                  key={command}
+                  type="button"
+                  className={`pybricks-drive-key key-${command} ${activeCommand === command ? "pressed" : ""}`}
+                  onPointerDown={pointerCommand(command)}
+                  onPointerUp={pointerStop}
+                  onPointerCancel={pointerStop}
+                  disabled={!active}
+                  aria-label={label}
+                >
+                  <Icon className="pybricks-drive-key-arrow" />
+                  <kbd>{kbd}</kbd>
                 </button>
+              ))}
+              <div className="pybricks-drive-readout" aria-live="polite">
+                <ActiveIcon className="pybricks-drive-readout-icon" />
+                <span>{activeMeta.label}</span>
               </div>
+            </div>
 
-              <div className="pybricks-drive-body">
-                <section className="pybricks-drive-stage" data-state={stageState} ref={stageRef} tabIndex={-1}>
-                  <div className="pybricks-drive-statusbar">
-                    <span className="pybricks-drive-state">
-                      <span className="pybricks-drive-dot" />
-                      {stageStateLabel}
-                    </span>
-                    <span className="pybricks-drive-speed-tag">{config.speed}°/s</span>
-                  </div>
+            {error && <div className="pybricks-drive-error">{error}</div>}
 
-                  <div className="pybricks-drive-pad" aria-label="Live movement controls">
-                    {DRIVE_KEYS.map(({ command, label, kbd, Icon }) => (
-                      <button
-                        key={command}
-                        type="button"
-                        className={`pybricks-drive-key key-${command} ${activeCommand === command ? "pressed" : ""}`}
-                        onPointerDown={pointerCommand(command)}
-                        onPointerUp={pointerStop}
-                        onPointerCancel={pointerStop}
-                        disabled={!active}
-                        aria-label={label}
-                      >
-                        <Icon className="pybricks-drive-key-arrow" />
-                        <kbd>{kbd}</kbd>
-                      </button>
-                    ))}
-                    <div className="pybricks-drive-readout" aria-live="polite">
-                      <ActiveIcon className="pybricks-drive-readout-icon" />
-                      <span>{activeMeta.label}</span>
-                    </div>
-                  </div>
+            {active ? (
+              <button type="button" className="btn pybricks-drive-stop" onClick={onStop}>
+                <FiSquare size={14} /> Stop live control
+              </button>
+            ) : (
+              <button type="button" className="btn pybricks-drive-start" onClick={start} disabled={!connected || running || starting}>
+                <FiPlay size={14} fill="currentColor" />
+                {starting ? "Downloading controller…" : running ? "Stop the current program first" : "Start live control"}
+              </button>
+            )}
 
-                  {error && <div className="pybricks-drive-error">{error}</div>}
+            <p className="pybricks-drive-safety">
+              Driving runs locally on the connected hub. Held keys stream every {LIVE_CONTROL_HOLD_HEARTBEAT_MS} ms — release
+              stops the motors, and the board brakes itself if the input stream drops.
+            </p>
+          </section>
 
-                  {active ? (
-                    <button type="button" className="btn pybricks-drive-stop" onClick={onStop}>
-                      <FiSquare size={14} /> Stop live control
-                    </button>
-                  ) : (
-                    <button type="button" className="btn pybricks-drive-start" onClick={start} disabled={!connected || running || starting}>
-                      <FiPlay size={14} fill="currentColor" />
-                      {starting ? "Downloading controller…" : running ? "Stop the current program first" : "Start live control"}
-                    </button>
-                  )}
-
-                  <p className="pybricks-drive-safety">
-                    Driving runs locally on the connected hub. Held keys stream every {LIVE_CONTROL_HOLD_HEARTBEAT_MS} ms — release
-                    stops the motors, and the board brakes itself if the input stream drops.
-                  </p>
-                </section>
-
-                <section className="pybricks-drive-setup">
-                  <div className="pybricks-drive-section-title">Motors</div>
-                  <div className="pybricks-drive-motor-grid">
-                    {[
-                      ["left", "Left"],
-                      ["right", "Right"],
-                    ].map(([side, label]) => (
-                      <div className="pybricks-drive-motor" key={side}>
-                        <label>
-                          <span>{label} motor port</span>
-                          <select
-                            value={config[`${side}Port`]}
-                            onChange={(event) => updateConfig({ [`${side}Port`]: event.target.value })}
-                            disabled={active}
-                          >
-                            {ports.map((port) => (
-                              <option key={port} value={port} disabled={port === config[side === "left" ? "rightPort" : "leftPort"]}>
-                                {port}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <label className="pybricks-drive-check">
-                          <input
-                            type="checkbox"
-                            checked={config[`${side}Reversed`]}
-                            onChange={(event) => updateConfig({ [`${side}Reversed`]: event.target.checked })}
-                            disabled={active}
-                          />
-                          Reverse direction
-                        </label>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="pybricks-drive-field">
-                    <span className="pybricks-drive-field-label">
-                      Speed <output>{config.speed}°/s</output>
-                    </span>
+          <section className="pybricks-drive-setup">
+            <div className="pybricks-drive-section-title">Motors</div>
+            <div className="pybricks-drive-motor-grid">
+              {[
+                ["left", "Left"],
+                ["right", "Right"],
+              ].map(([side, label]) => (
+                <div className="pybricks-drive-motor" key={side}>
+                  <label>
+                    <span>{label} motor port</span>
+                    <select
+                      value={config[`${side}Port`]}
+                      onChange={(event) => updateConfig({ [`${side}Port`]: event.target.value })}
+                      disabled={active}
+                    >
+                      {ports.map((port) => (
+                        <option key={port} value={port} disabled={port === config[side === "left" ? "rightPort" : "leftPort"]}>
+                          {port}{telemetryAvailable ? (detectedMotorPorts.includes(port) ? " · motor" : " · empty") : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="pybricks-drive-check">
                     <input
-                      type="range"
-                      min="50"
-                      max="1500"
-                      step="50"
-                      value={config.speed}
-                      onChange={(event) => updateConfig({ speed: event.target.value })}
+                      type="checkbox"
+                      checked={config[`${side}Reversed`]}
+                      onChange={(event) => updateConfig({ [`${side}Reversed`]: event.target.checked })}
                       disabled={active}
                     />
-                  </div>
+                    Reverse direction
+                  </label>
+                </div>
+              ))}
+            </div>
 
-                  <div className="pybricks-drive-field">
-                    <span className="pybricks-drive-field-label">Turning</span>
-                    <div className="pybricks-drive-segmented" role="group" aria-label="Turning mode">
-                      {[
-                        ["spot", "Spot turn"],
-                        ["arc", "Arc turn"],
-                      ].map(([mode, label]) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          className={config.turnMode === mode ? "active" : ""}
-                          onClick={() => updateConfig({ turnMode: mode })}
-                          disabled={active}
-                          aria-pressed={config.turnMode === mode}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </section>
+            <div className="pybricks-drive-field">
+              <span className="pybricks-drive-field-label">
+                Speed <output>{config.speed}°/s</output>
+              </span>
+              <input
+                type="range"
+                min="50"
+                max="1500"
+                step="50"
+                value={config.speed}
+                onChange={(event) => updateConfig({ speed: event.target.value })}
+                disabled={active}
+              />
+            </div>
+
+            <div className="pybricks-drive-field">
+              <span className="pybricks-drive-field-label">Turning</span>
+              <div className="pybricks-drive-segmented" role="group" aria-label="Turning mode">
+                {[
+                  ["spot", "Spot turn"],
+                  ["arc", "Arc turn"],
+                ].map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={config.turnMode === mode ? "active" : ""}
+                    onClick={() => updateConfig({ turnMode: mode })}
+                    disabled={active}
+                    aria-pressed={config.turnMode === mode}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
+            </div>
+          </section>
+        </div>
 
-              <section className="pybricks-drive-keycode" data-open={advancedOpen}>
-                <button
-                  type="button"
-                  className="pybricks-drive-keycode-toggle"
-                  onClick={() => setAdvancedOpen((value) => !value)}
-                  aria-expanded={advancedOpen}
-                >
-                  <span>
-                    <strong>Key code</strong>
-                    <small>
-                      The Python downloaded to the board for each key. Names: <code>left_motor</code>, <code>right_motor</code>,{" "}
-                      <code>speed</code>, <code>inner_speed</code>. Runs repeatedly while the key is held.
-                    </small>
-                  </span>
-                  {advancedOpen ? <FiChevronUp /> : <FiChevronDown />}
-                </button>
+        <section className="pybricks-drive-keycode" data-open={advancedOpen}>
+          <button
+            type="button"
+            className="pybricks-drive-keycode-toggle"
+            onClick={() => setAdvancedOpen((value) => !value)}
+            aria-expanded={advancedOpen}
+          >
+            <span>
+              <strong>Key code</strong>
+              <small>
+                The Python downloaded to the board for each key. Names: <code>left_motor</code>, <code>right_motor</code>,{" "}
+                <code>speed</code>, <code>inner_speed</code>. Runs repeatedly while the key is held.
+              </small>
+            </span>
+            {advancedOpen ? <FiChevronUp /> : <FiChevronDown />}
+          </button>
 
-                {advancedOpen && (
-                  <div className="pybricks-drive-keycode-body">
-                    <div className="pybricks-drive-keycode-bar">
-                      {active ? (
-                        <span className="pybricks-drive-code-note">Stop live control to edit the downloaded code.</span>
-                      ) : (
-                        <span>Edit any handler, or reset to the generated defaults.</span>
-                      )}
-                      <button type="button" onClick={resetAllKeyCode} disabled={active}>
-                        <FiRefreshCw size={12} /> Reset all
-                      </button>
-                    </div>
-                    <div className="pybricks-drive-code-grid">
-                      {CODE_LABELS.map(([key, shortcutLabel, label]) => (
-                        <label key={key}>
-                          <span className="pybricks-drive-code-label">
-                            <span><kbd>{shortcutLabel}</kbd> {label}</span>
-                            <button type="button" onClick={() => resetKeyCode(key)} disabled={active}>Reset</button>
-                          </span>
-                          <textarea
-                            value={config.customCode[key]}
-                            onChange={(event) => updateCustomCode(key, event.target.value)}
-                            disabled={active}
-                            spellCheck="false"
-                          />
-                        </label>
-                      ))}
-                    </div>
-                  </div>
+          {advancedOpen && (
+            <div className="pybricks-drive-keycode-body">
+              <div className="pybricks-drive-keycode-bar">
+                {active ? (
+                  <span className="pybricks-drive-code-note">Stop live control to edit the downloaded code.</span>
+                ) : (
+                  <span>Edit any handler, or reset to the generated defaults.</span>
                 )}
-              </section>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+                <button type="button" onClick={resetAllKeyCode} disabled={active}>
+                  <FiRefreshCw size={12} /> Reset all
+                </button>
+              </div>
+              <div className="pybricks-drive-code-grid">
+                {CODE_LABELS.map(([key, shortcutLabel, label]) => (
+                  <label key={key}>
+                    <span className="pybricks-drive-code-label">
+                      <span><kbd>{shortcutLabel}</kbd> {label}</span>
+                      <button type="button" onClick={() => resetKeyCode(key)} disabled={active}>Reset</button>
+                    </span>
+                    <textarea
+                      value={config.customCode[key]}
+                      onChange={(event) => updateCustomCode(key, event.target.value)}
+                      disabled={active}
+                      spellCheck="false"
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      </Modal>
     </>
   );
 }

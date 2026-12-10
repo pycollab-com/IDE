@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pycollab.com/schemas/spike-reference-matrix-v1.json",
+  "title": "PyCollab SPIKE reference matrix",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "referenceVersion",
+    "captureEnvironment",
+    "evidence",
+    "modes",
+    "deviations"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "referenceVersion": { "type": "string", "minLength": 1 },
+    "captureEnvironment": {
+      "type": "object",
+      "required": ["status", "browser", "operatingSystem", "locale", "viewport", "deviceScaleFactor", "capturedAt"],
+      "properties": {
+        "status": { "enum": ["frozen", "incomplete"] },
+        "browser": { "type": ["string", "null"] },
+        "operatingSystem": { "type": ["string", "null"] },
+        "locale": { "type": ["string", "null"] },
+        "viewport": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["width", "height"],
+              "properties": {
+                "width": { "type": "integer", "minimum": 1 },
+                "height": { "type": "integer", "minimum": 1 }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "deviceScaleFactor": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "capturedAt": { "type": ["string", "null"], "format": "date-time" },
+        "officialAppBuild": { "type": ["string", "null"] },
+        "hubOsVersion": { "type": ["string", "null"] },
+        "firmwareVersion": { "type": ["string", "null"] },
+        "transport": { "type": ["string", "null"] },
+        "devices": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "sha256", "privatePath"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "enum": ["screenshot", "video", "semantic", "network", "measurement", "physical-hub"] },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "privatePath": { "type": "string", "minLength": 1 },
+          "capturedAt": { "type": "string", "format": "date-time" },
+          "independentlyVerified": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "modes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/mode" }
+    },
+    "deviations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/deviation" }
+    }
+  },
+  "$defs": {
+    "observationStatus": {
+      "enum": ["verified", "observed", "deviation", "missing-evidence"]
+    },
+    "supportClass": {
+      "enum": ["hub-native", "host-assisted", "unsupported"]
+    },
+    "mode": {
+      "type": "object",
+      "required": ["id", "officialLabel", "order", "status", "evidenceIds", "categories"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "officialLabel": { "type": "string", "minLength": 1 },
+        "order": { "type": "integer", "minimum": 0 },
+        "status": { "$ref": "#/$defs/observationStatus" },
+        "evidenceIds": { "type": "array", "items": { "type": "string" } },
+        "categories": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/category" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "category": {
+      "type": "object",
+      "required": ["id", "officialLabel", "order", "status", "evidenceIds", "blocks"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "officialLabel": { "type": "string", "minLength": 1 },
+        "order": { "type": "integer", "minimum": 0 },
+        "status": { "$ref": "#/$defs/observationStatus" },
+        "evidenceIds": { "type": "array", "items": { "type": "string" } },
+        "blocks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/block" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "block": {
+      "type": "object",
+      "required": [
+        "id",
+        "officialLabel",
+        "order",
+        "status",
+        "supportClass",
+        "evidenceIds",
+        "defaults",
+        "geometry",
+        "runtimeSemantics",
+        "testIds"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "officialLabel": { "type": "string", "minLength": 1 },
+        "order": { "type": "integer", "minimum": 0 },
+        "status": { "$ref": "#/$defs/observationStatus" },
+        "supportClass": { "$ref": "#/$defs/supportClass" },
+        "evidenceIds": { "type": "array", "items": { "type": "string" } },
+        "defaults": { "type": "object" },
+        "geometry": {
+          "type": "object",
+          "properties": {
+            "width": { "type": ["number", "null"], "minimum": 0 },
+            "height": { "type": ["number", "null"], "minimum": 0 },
+            "shape": { "type": ["string", "null"] },
+            "color": { "type": ["string", "null"] },
+            "typography": { "type": ["object", "null"] }
+          },
+          "additionalProperties": true
+        },
+        "runtimeSemantics": { "type": ["object", "null"] },
+        "testIds": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
+    "deviation": {
+      "type": "object",
+      "required": ["id", "scope", "status", "reason", "evidenceIds"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "scope": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["open", "accepted", "resolved"] },
+        "reason": { "type": "string", "minLength": 1 },
+        "evidenceIds": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

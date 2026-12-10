@@ -15,7 +15,22 @@ const titleCase = (value) =>
 const KIND_METRICS = {
   motor: [
     { key: "angle", label: "Angle", primary: true, format: (p) => (fin(p.angle) ? `${Math.round(p.angle)}°` : null) },
-    { key: "speed", label: "Speed", format: (p) => (fin(p.speed) ? `${Math.round(p.speed)}°/s` : null) },
+    {
+      key: "speed",
+      label: "Speed",
+      format: (p) =>
+        fin(p.speedPercent)
+          ? `${Math.round(p.speedPercent)}%`
+          : fin(p.speed)
+            ? `${Math.round(p.speed)}°/s`
+            : null,
+    },
+    { key: "power", label: "Power", format: (p) => (fin(p.power) ? `${Math.round(p.power)}%` : null) },
+    {
+      key: "absolutePosition",
+      label: "Absolute",
+      format: (p) => (fin(p.absolutePosition) ? `${Math.round(p.absolutePosition)}°` : null),
+    },
   ],
   color: [
     {
@@ -30,12 +45,22 @@ const KIND_METRICS = {
     { key: "reflection", label: "Reflection", format: (p) => (fin(p.reflection) ? `${p.reflection}%` : null) },
     { key: "ambient", label: "Ambient", format: (p) => (fin(p.ambient) ? `${p.ambient}%` : null) },
     { key: "distance", label: "Proximity", format: (p) => (fin(p.distance) ? `${Math.round(p.distance)}` : null) },
+    {
+      key: "rawRgb",
+      label: "Raw RGB",
+      format: (p) => (Array.isArray(p.rawRgb) && p.rawRgb.every(fin) ? p.rawRgb.join(", ") : null),
+    },
   ],
   distance: [
     { key: "distance", label: "Distance", primary: true, format: (p) => (fin(p.distance) ? `${Math.round(p.distance)} mm` : null) },
   ],
   force: [
     { key: "force", label: "Force", primary: true, format: (p) => (fin(p.force) ? `${p.force.toFixed(1)} N` : null) },
+    {
+      key: "forcePercent",
+      label: "Force",
+      format: (p) => (fin(p.forcePercent) ? `${Math.round(p.forcePercent)}%` : null),
+    },
     { key: "pressed", label: "Pressed", format: (p) => (p.pressed === true ? "Yes" : p.pressed === false ? "No" : null) },
   ],
   // Hub-level IMU readings, fed through as a pseudo-port so the customize and
@@ -44,19 +69,39 @@ const KIND_METRICS = {
     { key: "up", label: "Up side", primary: true, format: (p) => (p.up ? titleCase(p.up) : null) },
     { key: "tilt", label: "Tilt", format: (p) => (fin(p.tilt?.[0]) ? `${p.tilt[0]}° / ${p.tilt[1]}°` : null) },
     { key: "heading", label: "Heading", format: (p) => (fin(p.heading) ? `${p.heading}°` : null) },
+    { key: "yawFace", label: "Yaw face", format: (p) => (p.yawFace ? titleCase(p.yawFace) : null) },
     { key: "stationary", label: "Still", format: (p) => (p.stationary === true ? "Yes" : p.stationary === false ? "No" : null) },
     { key: "accel", label: "Accel", format: (p) => (fin(p.acceleration?.[0]) ? p.acceleration.join(", ") : null) },
     { key: "gyro", label: "Gyro", format: (p) => (fin(p.angularVelocity?.[0]) ? p.angularVelocity.join(", ") : null) },
+  ],
+  device: [
+    {
+      key: "pixels",
+      label: "3×3 pixels",
+      primary: true,
+      format: (p) =>
+        Array.isArray(p.pixels)
+          ? `${p.pixels.filter((value) => value > 0).length} lit`
+          : null,
+    },
+  ],
+  matrix: [
+    {
+      key: "pixels",
+      label: "5×5 display",
+      primary: true,
+      format: (p) => (Array.isArray(p.pixels) ? `${p.pixels.filter((value) => value > 0).length} lit` : null),
+    },
   ],
 };
 
 // Secondary readings shown by default — the "important stuff" that is on without
 // the user touching anything. Everything else is opt-in via Customize readings.
 const DEFAULT_SECONDARY = {
-  motor: ["speed"],
-  color: ["reflection"],
-  force: ["pressed"],
-  motion: ["tilt", "heading", "stationary"],
+  motor: ["speed", "power"],
+  color: ["reflection", "rawRgb"],
+  force: ["forcePercent", "pressed"],
+  motion: ["tilt", "heading", "yawFace", "stationary"],
 };
 
 export function getKindMetrics(kind) {

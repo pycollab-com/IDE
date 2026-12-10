@@ -1,5 +1,5 @@
 import json
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from datetime import datetime
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -7,18 +7,51 @@ from pydantic import Field
 from pydantic import field_validator
 
 
-ProjectType = Literal["normal", "pybricks"]
+ProjectType = Literal["normal", "pybricks", "spike"]
+
+
+class FirstTouch(BaseModel):
+    """Where a visitor first arrived, as the browser saw it."""
+    landing_path: Optional[str] = Field(default=None, max_length=512)
+    referrer: Optional[str] = Field(default=None, max_length=1024)
+    utm_source: Optional[str] = Field(default=None, max_length=200)
+    utm_medium: Optional[str] = Field(default=None, max_length=200)
+    utm_campaign: Optional[str] = Field(default=None, max_length=200)
+    ref: Optional[str] = Field(default=None, max_length=64)
+
+
+class VisitStart(FirstTouch):
+    timezone: Optional[str] = Field(default=None, max_length=64)
+    locale: Optional[str] = Field(default=None, max_length=16)
+
+
+class SignupAttribution(BaseModel):
+    visit_id: Optional[str] = Field(default=None, max_length=36)
+    first_visit_id: Optional[str] = Field(default=None, max_length=36)
+    # Used when the visit was never recorded (Do Not Track / Global Privacy Control).
+    first_touch: Optional[FirstTouch] = None
+    timezone: Optional[str] = Field(default=None, max_length=64)
+    locale: Optional[str] = Field(default=None, max_length=16)
+    platform: Optional[str] = Field(default=None, max_length=16)
+
+
+class SignupSurvey(BaseModel):
+    heard_from: Optional[str] = Field(default=None, max_length=32)
+    heard_from_other: Optional[str] = Field(default=None, max_length=120)
+    role: Optional[str] = Field(default=None, max_length=32)
+
+
+class ClientEvent(BaseModel):
+    name: str = Field(max_length=40)
+    project_id: Optional[int] = None
+    props: Dict[str, Any] = Field(default_factory=dict, max_length=20)
 
 
 class UserCreate(BaseModel):
     username: str
     password: str
     display_name: str | None = None
-
-
-class PinAuth(BaseModel):
-    pin: str
-    display_name: str
+    attribution: Optional[SignupAttribution] = None
 
 
 class UserOut(BaseModel):
@@ -59,46 +92,99 @@ class UserUpdate(BaseModel):
     bio: Optional[str] = None
     description: Optional[str] = None
     links: Optional[List[str]] = None
-    password: Optional[str] = None
     email: Optional[str] = None
+
+
+class PasswordChange(BaseModel):
+    current_password: Optional[str] = None
+    new_password: str
 
 
 class UserMeOut(UserOut):
     email: Optional[str] = None
     email_verified: bool = False
     has_google: bool = False
-
-
-class AdminUserOut(UserOut):
-    created_at: datetime
-    password_hash: str
-    password_plain: Optional[str] = None
+    password_set: bool = True
 
 
 class AdminUserUpdate(BaseModel):
     username: Optional[str] = None
     display_name: Optional[str] = None
-    password: Optional[str] = None
-    bio: Optional[str] = None
-    profile_picture_path: Optional[str] = None
     is_banned: Optional[bool] = None
     is_admin: Optional[bool] = None
 
 
-class AdminStatsOut(BaseModel):
-    total_users: int = 0
-    admins: int = 0
-    banned_users: int = 0
-    online_users: int = 0
-    new_users_7d: int = 0
-    total_projects: int = 0
-    public_projects: int = 0
-    pybricks_projects: int = 0
-    new_projects_7d: int = 0
-    total_files: int = 0
-    total_conversations: int = 0
-    total_messages: int = 0
-    total_follows: int = 0
+class AdminBanRequest(BaseModel):
+    reason: Optional[str] = Field(default=None, max_length=200)
+
+
+class AdminUserOut(BaseModel):
+    id: int
+    username: str
+    display_name: str
+    created_at: datetime
+    is_admin: bool
+    is_banned: bool
+    profile_picture_path: Optional[str] = None
+    email: Optional[str] = None
+    email_verified: bool = False
+    has_password: bool = True
+    has_google: bool = False
+    passkeys: int = 0
+    project_count: int = 0
+    last_seen_at: Optional[datetime] = None
+    online: bool = False
+    # Present only for accounts created after analytics began; human-readable labels.
+    country: Optional[str] = None
+    channel: Optional[str] = None
+    referrer_domain: Optional[str] = None
+    signup_method: Optional[str] = None
+    signup_platform: Optional[str] = None
+    heard_from: Optional[str] = None
+    heard_from_other: Optional[str] = None
+    role: Optional[str] = None
+
+
+class AdminUserPage(BaseModel):
+    items: List[AdminUserOut]
+    total: int
+    counts: Dict[str, int]
+
+
+class AdminProjectRow(BaseModel):
+    id: int
+    public_id: str
+    name: str
+    project_type: ProjectType
+    editor_mode: str
+    owner_id: int
+    owner_username: Optional[str] = None
+    owner_display_name: Optional[str] = None
+    is_public: bool
+    file_count: int = 0
+    collaborator_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class AdminProjectPage(BaseModel):
+    items: List[AdminProjectRow]
+    total: int
+    counts: Dict[str, int]
+
+
+class AdminProjectCollaborator(BaseModel):
+    user_id: int
+    username: str
+    display_name: str
+    role: str
+    joined_at: datetime
+
+
+class AdminProjectDetail(AdminProjectRow):
+    description: Optional[str] = None
+    has_share_code: bool = False
+    collaborators: List[AdminProjectCollaborator]
 
 
 class TokenResponse(BaseModel):
@@ -125,6 +211,7 @@ class GoogleSignupCompleteRequest(BaseModel):
     signup_token: str
     username: str
     display_name: str
+    attribution: Optional[SignupAttribution] = None
 
 
 class GoogleEmailVerifyRequest(BaseModel):
@@ -135,6 +222,7 @@ class ProjectFileOut(BaseModel):
     id: int
     name: str
     content: str
+    rev: Optional[int] = None
     sort_order: int = 0
 
     model_config = ConfigDict(from_attributes=True)
@@ -154,6 +242,11 @@ class ProjectBlockDocumentOut(BaseModel):
     workspace_json: str
     workspace_version: int = 1
     generated_entry_module: str = "main.py"
+    epoch: str
+    rev: int = 0
+    base_rev: int = 0
+    workspace_hash: str
+    protocol_version: int = 1
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -161,6 +254,8 @@ class ProjectBlockDocumentOut(BaseModel):
 class ProjectCollaboratorOut(BaseModel):
     user_id: int
     role: str
+    display_name: Optional[str] = None
+    username: Optional[str] = None
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -170,6 +265,11 @@ class ProjectCreate(BaseModel):
     project_type: ProjectType = "normal"
     description: Optional[str] = None
     is_public: bool = False
+
+
+class ProjectUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
 
 
 class ProjectDuplicateRequest(BaseModel):
@@ -196,6 +296,7 @@ class ProjectOut(BaseModel):
     entry_block_document_id: Optional[int] = None
     owner_id: int
     owner_name: Optional[str] = None  # Will be populated by the API
+    owner_username: Optional[str] = None
     is_public: bool = False
     files: List[ProjectFileOut] = []
     folders: List[ProjectFolderOut] = []
@@ -204,6 +305,24 @@ class ProjectOut(BaseModel):
     permissions: ProjectPermissionsOut = Field(default_factory=ProjectPermissionsOut)
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ProjectSummaryOut(BaseModel):
+    id: int
+    public_id: str
+    name: str
+    project_type: ProjectType = "normal"
+    description: Optional[str] = None
+    editor_mode: str = "text"
+    owner_id: int
+    owner_name: Optional[str] = None
+    owner_username: Optional[str] = None
+    is_public: bool = False
+    file_count: int = 0
+    collaborators: List[ProjectCollaboratorOut] = []
+    permissions: ProjectPermissionsOut = Field(default_factory=ProjectPermissionsOut)
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
 
 
 class ProjectTaskOut(BaseModel):
@@ -246,6 +365,7 @@ class ProjectSnapshotOut(BaseModel):
     created_by_name: str
     created_at: datetime
     file_count: int = 0
+    block_document_count: int = 0
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -261,10 +381,24 @@ class ProjectSnapshotDiffFileOut(BaseModel):
     current_content: str = ""
 
 
+class ProjectSnapshotDiffBlockDocumentOut(BaseModel):
+    name: str
+    status: SnapshotFileStatus
+    current_document_id: Optional[int] = None
+    snapshot_workspace_json: str = "{}"
+    current_workspace_json: str = "{}"
+    snapshot_generated_entry_module: str = "main.py"
+    current_generated_entry_module: str = "main.py"
+    snapshot_is_entry: bool = False
+    current_is_entry: bool = False
+
+
 class ProjectSnapshotInspectOut(BaseModel):
     snapshot: ProjectSnapshotOut
     files: List[ProjectSnapshotDiffFileOut] = Field(default_factory=list)
     changed_file_count: int = 0
+    block_documents: List[ProjectSnapshotDiffBlockDocumentOut] = Field(default_factory=list)
+    changed_block_document_count: int = 0
 
 
 class ProjectSnapshotRestoreRequest(BaseModel):
@@ -300,6 +434,7 @@ class ProjectSnapshotRestoreOut(BaseModel):
     updated_files: int = 0
     restore_scope: Literal["full", "partial"] = "full"
     restored_file_names: List[str] = Field(default_factory=list)
+    updated_block_documents: int = 0
     safety_snapshot: Optional[ProjectSnapshotOut] = None
 
 
@@ -358,16 +493,6 @@ class ProjectBlockDocumentUpdate(BaseModel):
     generated_entry_module: Optional[str] = None
 
 
-class RunRequest(BaseModel):
-    file_id: Optional[int] = None
-    stdin: Optional[str] = ""
-
-
-class RunResult(BaseModel):
-    output: str
-    return_code: int
-
-
 class ConversationOut(BaseModel):
     id: str
     user_a_id: int
@@ -421,14 +546,39 @@ class ConversationDetail(BaseModel):
     can_send: bool = True
 
 
+MAX_MESSAGE_LENGTH = 2000
+
+
+def _clean_message_body(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    body = value.strip()
+    if len(body) > MAX_MESSAGE_LENGTH:
+        raise ValueError(f"Message must be {MAX_MESSAGE_LENGTH} characters or less")
+    return body
+
+
 class ConversationStart(BaseModel):
     target_user_id: int
     initial_message: Optional[str] = None
 
+    @field_validator("initial_message")
+    @classmethod
+    def _validate_initial_message(cls, value):
+        return _clean_message_body(value) or None
+
 
 class MessageSend(BaseModel):
     body: str
-    client_message_id: Optional[str] = None
+    client_message_id: Optional[str] = Field(default=None, max_length=128)
+
+    @field_validator("body")
+    @classmethod
+    def _validate_body(cls, value):
+        body = _clean_message_body(value)
+        if not body:
+            raise ValueError("Message cannot be empty")
+        return body
 
 
 class PasskeyRegisterStart(BaseModel):

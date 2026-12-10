@@ -18,3 +18,5 @@ AGENTS.md
 .playwright/
 playwright-report/
 test-results/
+.spike-reference-artifacts/
+client/.spike-reference-artifacts/

@@ -1,4 +1,4 @@
-fastapi==0.111.0
+fastapi==0.165.1
 uvicorn[standard]==0.30.1
-pytest==8.2.2
-httpx==0.27.0
+# Form parsing for the desktop Google sign-in callback; FastAPI no longer pulls it in.
+python-multipart==0.0.34

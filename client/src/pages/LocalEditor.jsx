@@ -12,14 +12,12 @@ import {
   FiFile,
   FiFolder,
   FiHardDrive,
-  FiMoon,
   FiMoreVertical,
   FiPlay,
   FiPlus,
   FiRefreshCw,
   FiSearch,
   FiSquare,
-  FiSun,
   FiTerminal,
   FiTrash2,
   FiX,
@@ -28,17 +26,12 @@ import {
 import { LOCAL_API_BASE, localApi } from "../api";
 import CommandPalette from "../components/CommandPalette";
 import PybricksBlocksEditor from "../pybricks-blocks/ui/PybricksBlocksEditor";
+import DevicePickerModal from "../components/DevicePickerModal";
 import { usePythonIntelligence } from "../python-intelligence/usePythonIntelligence";
 import { PROJECT_TYPE_PYBRICKS } from "../projects/projectTypes";
 import PybricksRunner from "../runtime/pybricksRunner";
 import PyodideRunner from "../runtime/pyodideRunner";
-import {
-  cancelDevicePicker,
-  onDevicePicker,
-  openBluetoothSettings,
-  resolveDevicePicker,
-  revealPath,
-} from "../utils/desktopBridge";
+import { revealPath } from "../utils/desktopBridge";
 
 const MAX_PROMPT_LENGTH = 120;
 
@@ -94,7 +87,7 @@ function isDevicePickerCancellationError(error) {
   );
 }
 
-export default function LocalEditorPage({ theme, toggleTheme, editorTheme }) {
+export default function LocalEditorPage({ editorTheme }) {
   const { id } = useParams();
   const navigate = useNavigate();
   const [project, setProject] = useState(null);
@@ -105,6 +98,7 @@ export default function LocalEditorPage({ theme, toggleTheme, editorTheme }) {
   const [currentFileId, setCurrentFileId] = useState(null);
   const [currentBlockDocumentId, setCurrentBlockDocumentId] = useState(null);
   const [activeEditorKind, setActiveEditorKind] = useState("file");
+  const openedProjectIdRef = useRef(null);
   const [generatedBlockCode, setGeneratedBlockCode] = useState("");
   const [showGeneratedBlockCode, setShowGeneratedBlockCode] = useState(false);
   const [runtimeReady, setRuntimeReady] = useState(false);
@@ -131,7 +125,6 @@ export default function LocalEditorPage({ theme, toggleTheme, editorTheme }) {
     hubRunning: false,
   });
   const [pybricksConnectionBusy, setPybricksConnectionBusy] = useState(false);
-  const [pybricksDevicePicker, setPybricksDevicePicker] = useState(null);
 
   const runnerRef = useRef(null);
   const outputRef = useRef("");
@@ -229,11 +222,18 @@ export default function LocalEditorPage({ theme, toggleTheme, editorTheme }) {
       setBlockDocuments(nextBlockDocuments);
       setTasks(tasksRes.data || []);
       setSnapshots(snapshotsRes.data || []);
+      const entryDocument =
+        nextBlockDocuments.find((document) => document.id === nextProject.entry_block_document_id) || nextBlockDocuments[0];
       setCurrentFileId((current) => (nextFiles.some((file) => file.id === current) ? current : nextFiles[0]?.id || null));
       setCurrentBlockDocumentId((current) =>
-        nextBlockDocuments.some((document) => document.id === current) ? current : nextBlockDocuments[0]?.id || null
+        nextBlockDocuments.some((document) => document.id === current) ? current : entryDocument?.id || null
       );
-      setActiveEditorKind(nextFiles.length > 0 ? "file" : nextBlockDocuments.length > 0 ? "blocks" : "file");
+      // Open on the project's saved mode the first time; reloads (checkpoint restore) keep the current view.
+      if (openedProjectIdRef.current !== id) {
+        openedProjectIdRef.current = id;
+        const opensBlocks = entryDocument && (nextProject.editor_mode === "blocks" || nextFiles.length === 0);
+        setActiveEditorKind(opensBlocks ? "blocks" : "file");
+      }
       setError("");
     } catch (err) {
       setError(err.response?.data?.detail || "Could not load project.");
@@ -243,12 +243,6 @@ export default function LocalEditorPage({ theme, toggleTheme, editorTheme }) {
   useEffect(() => {
     loadProject();
   }, [id]);
-
-  useEffect(() => {
-    return onDevicePicker((payload) => {
-      setPybricksDevicePicker(payload || null);
-    });
-  }, []);
 
   useEffect(() => {
     if (!currentFileId && files.length > 0) {
@@ -453,7 +447,6 @@ export default function LocalEditorPage({ theme, toggleTheme, editorTheme }) {
         setError(err.message || "Failed to connect hub.");
       }
     } finally {
-      setPybricksDevicePicker(null);
       setPybricksConnectionBusy(false);
     }
   };
@@ -467,34 +460,6 @@ export default function LocalEditorPage({ theme, toggleTheme, editorTheme }) {
       setError(err.message || "Failed to disconnect hub.");
     } finally {
       setPybricksConnectionBusy(false);
-    }
-  };
-
-  const choosePybricksDevice = async (deviceId) => {
-    if (!pybricksDevicePicker?.id || !deviceId) return;
-    try {
-      await resolveDevicePicker(pybricksDevicePicker.id, deviceId);
-    } catch (err) {
-      setError(err.message || "Could not select device.");
-    }
-  };
-
-  const cancelPybricksDeviceSelection = async () => {
-    if (!pybricksDevicePicker?.id) return;
-    try {
-      await cancelDevicePicker(pybricksDevicePicker.id);
-      setError("");
-    } catch (err) {
-      setError(err.message || "Could not cancel device selection.");
-    } finally {
-      setPybricksDevicePicker(null);
-    }
-  };
-
-  const openPybricksBluetoothSettings = async () => {
-    const result = await openBluetoothSettings();
-    if (!result?.ok) {
-      setError(result?.error || "Could not open Bluetooth settings.");
     }
   };
 
@@ -1020,9 +985,6 @@ export default function LocalEditorPage({ theme, toggleTheme, editorTheme }) {
             </span>
           </div>
           <div className="es-footer-row">
-            <button className="es-icon-btn" onClick={toggleTheme} title="Toggle theme">
-              {theme === "dark" ? <FiSun size={15} /> : <FiMoon size={15} />}
-            </button>
             <button className="es-share-btn local-editor-reveal-btn" onClick={handleRevealProject} disabled={!project?.root_path}>
               <FiHardDrive size={13} /> Open folder
             </button>
@@ -1164,60 +1126,7 @@ export default function LocalEditorPage({ theme, toggleTheme, editorTheme }) {
             </div>
           )}
 
-          {pybricksDevicePicker && isPybricksProject && (
-            <div className="modal-overlay" onClick={() => !pybricksConnectionBusy && cancelPybricksDeviceSelection()}>
-              <div className="panel modal-card pybricks-device-picker-modal" onClick={(event) => event.stopPropagation()}>
-                <div className="project-type-modal-header">
-                  <div>
-                    <div className="panel-title">
-                      Select {pybricksDevicePicker.kind === "usb" ? "wired" : "Bluetooth"} PyBricks hub
-                    </div>
-                    <div className="muted project-type-modal-subtitle">
-                      {pybricksDevicePicker.devices?.length
-                        ? "Choose the hub to connect for this local project."
-                        : pybricksDevicePicker.kind === "usb"
-                          ? "Plug in a compatible PyBricks hub and keep this picker open."
-                          : "Keep the hub awake and discoverable while the IDE scans nearby devices."}
-                    </div>
-                  </div>
-                  <button className="btn-ghost modal-close" onClick={cancelPybricksDeviceSelection} title="Close">
-                    <FiX size={18} />
-                  </button>
-                </div>
-
-                {pybricksDevicePicker.devices?.length ? (
-                  <div className="pybricks-device-list">
-                    {pybricksDevicePicker.devices.map((device) => (
-                      <button key={device.id} className="project-type-option pybricks-device-option" onClick={() => choosePybricksDevice(device.id)}>
-                        <span className="project-type-option-title">{device.name}</span>
-                        <span className="project-type-option-copy pybricks-device-detail">{device.detail}</span>
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="pybricks-device-empty">
-                    <FiRefreshCw size={18} />
-                    <span>
-                      {pybricksDevicePicker.kind === "usb"
-                        ? "Searching for available hubs…"
-                        : "Searching for available hubs. If macOS blocks Bluetooth access, open Bluetooth settings and allow PyCollab IDE."}
-                    </span>
-                  </div>
-                )}
-
-                <div className="pybricks-device-actions">
-                  {pybricksDevicePicker.kind === "bluetooth" && !pybricksDevicePicker.devices?.length ? (
-                    <button className="btn btn-ghost" onClick={openPybricksBluetoothSettings}>
-                      Open Bluetooth Settings
-                    </button>
-                  ) : null}
-                  <button className="btn btn-ghost" onClick={cancelPybricksDeviceSelection}>
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+          {isPybricksProject && <DevicePickerModal />}
         </header>
 
         {error && <div className="alert alert-error local-editor-top-alert">{error}</div>}

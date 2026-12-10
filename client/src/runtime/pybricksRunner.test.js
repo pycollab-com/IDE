@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseHubMonitorPayload } from "./pybricksHubMonitor.js";
+import {
+  createHubMonitorSource,
+  parseHubMonitorPayload,
+  stabilizeHubPorts,
+} from "./pybricksHubMonitor.js";
 import { PybricksRunner } from "./pybricksRunner.js";
 
 const encoder = new TextEncoder();
@@ -69,7 +73,7 @@ function attachSuccessfulMonitorTransport(runner, { legacy = false, rejectModern
         queueMicrotask(() =>
           runner._handleHubEvent(
             stdoutEvent(
-              "\x1ePYCOLLAB_HUB:H|7418|A,M,48,91,0;B,C,61,RED,0,95,80,62,-1;C,E;D,E;E,E;F,E\r\n",
+              "\x1ePYCOLLAB_HUB:H|7418|A,M,48,91,0;B,C,61,RED,0,95,80,62,-1;C,E;D,E;E,E;F,E\r\n\x1ePYCOLLAB_HUB:H|7418|A,M,48,91,0;B,C,61,RED,0,95,80,62,-1;C,E;D,E;E,E;F,E\r\n",
             ),
           ),
         );
@@ -121,6 +125,79 @@ test("hub monitor retries legacy REPL when an unversioned hub rejects modern sta
   assert.equal(states.at(-1).telemetryAvailable, true);
   assert.ok(commands.some((command) => command[0] === 1 && command[1] === 0x80));
   assert.ok(commands.some((command) => command[0] === 2));
+});
+
+test("starting a user run cancels an in-flight hub monitor before its REPL fallback", async () => {
+  const { runner } = createConnectedRunner({ maxUserProgramSize: 1024 });
+  const commands = [];
+  let modernReplStarted;
+  const modernReplStart = new Promise((resolve) => {
+    modernReplStarted = resolve;
+  });
+  runner.transport = {
+    async sendCommand(command) {
+      commands.push([...command]);
+      if (command[0] === 1 && command[1] === 0x80) {
+        modernReplStarted();
+      }
+    },
+  };
+  runner.workerReady = true;
+  runner.compileFn = async () => ({
+    status: 0,
+    mpy: new Uint8Array([1, 2, 3]),
+    out: [],
+    err: [],
+  });
+
+  const monitor = runner._startHubMonitor();
+  await modernReplStart;
+  await runner.run({
+    files: [{ id: 1, name: "main.py", content: "print('ok')" }],
+    entryFileId: 1,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  await monitor;
+
+  const userProgramStart = commands.findIndex(
+    (command) => command[0] === 1 && command[1] === 0,
+  );
+  assert.notEqual(userProgramStart, -1);
+  assert.equal(
+    commands.slice(userProgramStart + 1).some((command) => command[0] === 2),
+    false,
+    "a cancelled monitor must not start the legacy REPL after the user program",
+  );
+});
+
+test("a stale hub monitor never continues on a replacement transport", async () => {
+  const { runner } = createConnectedRunner();
+  let modernReplStarted;
+  const modernReplStart = new Promise((resolve) => {
+    modernReplStarted = resolve;
+  });
+  const firstTransport = {
+    async sendCommand(command) {
+      if (command[0] === 1 && command[1] === 0x80) {
+        modernReplStarted();
+      }
+    },
+  };
+  const replacementCommands = [];
+  runner.transport = firstTransport;
+
+  const monitor = runner._startHubMonitor();
+  await modernReplStart;
+  runner.transport = {
+    async sendCommand(command) {
+      replacementCommands.push([...command]);
+    },
+  };
+  runner._handleHubEvent(stdoutEvent("Pybricks MicroPython\r\n>>> "));
+  await monitor;
+
+  assert.deepEqual(replacementCommands, []);
+  assert.equal(runner.monitorRunning, false);
 });
 
 test("typed monitor payload preserves ordered battery and port information", () => {
@@ -187,4 +264,69 @@ test("missing color sensor distance stays unavailable", () => {
   );
 
   assert.equal(payload.ports[0].distance, null);
+});
+
+test("passive motor IDs are reported as generic DC motors", () => {
+  const payload = parseHubMonitorPayload(
+    "H|7260|A,P,2;B,E;C,E;D,E;E,E;F,E",
+    "Prime Hub",
+  );
+
+  assert.equal(payload.ports[0].kind, "motor");
+  assert.equal(payload.ports[0].motorClass, "dc");
+  assert.equal(payload.ports[0].device, "DC Motor");
+  assert.equal(payload.ports[0].angle, null);
+});
+
+test("port correction rejects one-frame false identities and disconnects", () => {
+  const pending = new Map();
+  const stable = parseHubMonitorPayload(
+    "H|7260|A,M,48,10,0;B,E;C,E;D,E;E,E;F,E",
+    "Prime Hub",
+  ).ports;
+  const falseIdentity = parseHubMonitorPayload(
+    "H|7260|A,P,2;B,E;C,E;D,E;E,E;F,E",
+    "Prime Hub",
+  ).ports;
+  const empty = parseHubMonitorPayload(
+    "H|7260|A,E;B,E;C,E;D,E;E,E;F,E",
+    "Prime Hub",
+  ).ports;
+
+  const afterFalseIdentity = stabilizeHubPorts(stable, falseIdentity, pending);
+  assert.equal(afterFalseIdentity[0].deviceId, 48);
+
+  const afterRecovery = stabilizeHubPorts(afterFalseIdentity, stable, pending);
+  assert.equal(afterRecovery[0].deviceId, 48);
+
+  const firstEmpty = stabilizeHubPorts(afterRecovery, empty, pending);
+  const secondEmpty = stabilizeHubPorts(firstEmpty, empty, pending);
+  const thirdEmpty = stabilizeHubPorts(secondEmpty, empty, pending);
+  assert.equal(firstEmpty[0].kind, "motor");
+  assert.equal(secondEmpty[0].kind, "motor");
+  assert.equal(thirdEmpty[0].kind, "empty");
+});
+
+test("hub monitor uses DCMotor for passive motors and validates encoded motors", () => {
+  const source = createHubMonitorSource("Prime Hub");
+
+  assert.match(source, /dc_motor_ids = \(1, 2\)/);
+  assert.match(source, /return device_id, DCMotor\(port\)/);
+  assert.match(source, /return device_id, Motor\(port\)/);
+  assert.match(source, /return name \+ ",P," \+ str\(device_id\)/);
+});
+
+test("a failed metric read preserves an attached port through a presence fallback", () => {
+  const payload = parseHubMonitorPayload(
+    "H|7260|A,E;B,E;C,E;D,E;E,E;F,M,49,,",
+    "Prime Hub",
+  );
+  const source = createHubMonitorSource("Prime Hub");
+
+  assert.equal(payload.ports[5].kind, "motor");
+  assert.equal(payload.ports[5].device, "SPIKE L Motor");
+  assert.equal(payload.ports[5].angle, null);
+  assert.equal(payload.ports[5].speed, null);
+  assert.match(source, /def connected_record\(name, port, device_id=0\):/);
+  assert.match(source, /return connected_record\(name, port, device_id\)/);
 });

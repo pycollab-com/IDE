@@ -14,7 +14,10 @@ Base.metadata.create_all(bind=engine)
 
 
 def _reset_db():
-    Base.metadata.drop_all(bind=engine)
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        Base.metadata.drop_all(bind=connection)
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
     Base.metadata.create_all(bind=engine)
 
 

@@ -5,8 +5,8 @@ import { FiSearch } from "react-icons/fi";
 export default function CommandPalette({
   open,
   onClose,
-  title = "Quick Search",
-  placeholder = "Type to search...",
+  title = "Search",
+  placeholder = "Type to search…",
   query = "",
   onQueryChange,
   items = [],

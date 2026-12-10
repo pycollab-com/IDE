@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { FiAlertCircle, FiArrowRight, FiLoader } from "react-icons/fi";
 import api from "../api";
 import { GOOGLE_CLIENT_ID } from "../googleConfig";
@@ -8,6 +8,9 @@ import {
   getDesktopGoogleFlow,
   startDesktopGoogleRedirect,
 } from "../utils/desktopAuthBridge";
+import "./desktopGoogleAuth.css";
+import { extractErrorDetail } from "../utils/apiErrors";
+import usePageTitle from "../ui/usePageTitle";
 
 function decodeJwtPayload(token) {
   const [, payload] = String(token || "").split(".");
@@ -25,6 +28,7 @@ function normalizeMode(mode) {
 }
 
 export default function DesktopGoogleAuthPage() {
+  usePageTitle("Log in with Google");
   const [error, setError] = useState("");
   const [processing, setProcessing] = useState(false);
   const [completingSignup, setCompletingSignup] = useState(false);
@@ -41,7 +45,7 @@ export default function DesktopGoogleAuthPage() {
   const flow = useMemo(() => getDesktopGoogleFlow(), []);
   const mode = normalizeMode(searchParams.get("mode") || flow?.mode);
 
-  const finishDesktopAuth = useCallback(async (payload) => {
+  const finishDesktopAuth = async (payload) => {
     if (!flow?.callbackUrl || !flow?.state) {
       throw new Error("Desktop callback is missing.");
     }
@@ -55,7 +59,7 @@ export default function DesktopGoogleAuthPage() {
     window.setTimeout(() => {
       window.close();
     }, 600);
-  }, [flow]);
+  };
 
   useEffect(() => {
     const returnedToken = hashParams.get("id_token");
@@ -73,7 +77,7 @@ export default function DesktopGoogleAuthPage() {
     try {
       startDesktopGoogleRedirect(mode, { callbackUrl, state });
     } catch (err) {
-      setError(err.message || "Google sign-in could not be started.");
+      setError(err.message || "Couldn't open Google. Try again.");
     }
   }, [hashParams, mode, searchParams]);
 
@@ -88,24 +92,24 @@ export default function DesktopGoogleAuthPage() {
       if (!returnedToken && !returnedError && callbackUrl && desktopState) {
         return;
       }
-      setError("Desktop Google sign-in session is missing. Return to PyCollab IDE and try again.");
+      setError("This login link has expired. Go back to the PyCollab app and try again.");
       return;
     }
 
     if (returnedError) {
-      setError(hashParams.get("error_description") || "Google sign-in was cancelled.");
+      setError(hashParams.get("error_description") || "Google login was cancelled.");
       clearDesktopGoogleFlow();
       return;
     }
 
     if (!returnedToken) {
-      setError("Google did not return a sign-in token. Return to PyCollab IDE and try again.");
+      setError("Google didn't finish the login. Go back to the PyCollab app and try again.");
       clearDesktopGoogleFlow();
       return;
     }
 
     if (returnedState !== flow.oauthState) {
-      setError("Desktop Google sign-in state did not match. Return to PyCollab IDE and try again.");
+      setError("This login link doesn't match your app. Go back to the PyCollab app and try again.");
       clearDesktopGoogleFlow();
       return;
     }
@@ -114,13 +118,13 @@ export default function DesktopGoogleAuthPage() {
     try {
       tokenPayload = decodeJwtPayload(returnedToken);
     } catch (err) {
-      setError(err.message || "Google sign-in returned an unreadable token.");
+      setError(err.message || "Google didn't finish the login. Try again.");
       clearDesktopGoogleFlow();
       return;
     }
 
     if (tokenPayload.nonce !== flow.nonce) {
-      setError("Desktop Google sign-in nonce did not match. Return to PyCollab IDE and try again.");
+      setError("This login link doesn't match your app. Go back to the PyCollab app and try again.");
       clearDesktopGoogleFlow();
       return;
     }
@@ -131,7 +135,7 @@ export default function DesktopGoogleAuthPage() {
       : audience === GOOGLE_CLIENT_ID;
 
     if (!hasExpectedAudience) {
-      setError("Google sign-in returned a token for the wrong client.");
+      setError("Google login failed. Go back to the PyCollab app and try again.");
       clearDesktopGoogleFlow();
       return;
     }
@@ -157,18 +161,18 @@ export default function DesktopGoogleAuthPage() {
         throw new Error("Unexpected Google auth response.");
       })
       .catch((err) => {
-        setError(err.response?.data?.detail || err.message || "Google sign-in failed.");
+        setError(extractErrorDetail(err, "Couldn't log in with Google."));
         clearDesktopGoogleFlow();
       })
       .finally(() => {
         setProcessing(false);
       });
-  }, [finishDesktopAuth, flow, hashParams, searchParams]);
+  }, [flow, hashParams, searchParams]);
 
   const completeSignup = async (event) => {
     event.preventDefault();
     if (!signupState?.signup_token) {
-      setError("Google sign-up could not be resumed. Return to PyCollab IDE and try again.");
+      setError("Google sign-up could not be resumed. Go back to the PyCollab app and try again.");
       return;
     }
 
@@ -182,7 +186,7 @@ export default function DesktopGoogleAuthPage() {
       });
       await finishDesktopAuth(res.data);
     } catch (err) {
-      setError(err.response?.data?.detail || "Google sign-up failed.");
+      setError(extractErrorDetail(err, "Couldn't sign up with Google."));
     } finally {
       setCompletingSignup(false);
     }
@@ -191,22 +195,22 @@ export default function DesktopGoogleAuthPage() {
   return (
     <main className="desktop-google-auth-page">
       <section className="desktop-google-auth-card">
-        <div className="desktop-google-auth-kicker">PyCollab IDE</div>
+        <div className="desktop-google-auth-kicker">PyCollab for Mac</div>
         <h1>
           {completed
-            ? "Signed in"
+            ? "You're logged in"
             : signupState
               ? "Finish your account"
               : mode === "register"
-                ? "Create account with Google"
-                : "Sign in with Google"}
+                ? "Sign up with Google"
+                : "Log in with Google"}
         </h1>
         <p>
           {completed
             ? "Return to the desktop app to continue."
             : signupState
-              ? "Choose your username and display name to finish desktop sign-in."
-              : "Redirecting to Google and finishing desktop sign-in in your browser."}
+              ? "Choose a username to finish signing up."
+              : "Opening Google. You'll be sent back to the desktop app when you're done."}
         </p>
 
         {processing ? (
@@ -231,7 +235,7 @@ export default function DesktopGoogleAuthPage() {
             </label>
             <label>
               <span>Username</span>
-              <input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="yourusername" required />
+              <input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="yourname" required />
             </label>
             <button type="submit" disabled={completingSignup}>
               {completingSignup ? "Finishing…" : <>Finish sign-up <FiArrowRight size={14} /></>}
@@ -240,112 +244,6 @@ export default function DesktopGoogleAuthPage() {
         ) : null}
       </section>
 
-      <style>{`
-        .desktop-google-auth-page {
-          min-height: 100vh;
-          display: grid;
-          place-items: center;
-          padding: 32px;
-          background:
-            radial-gradient(circle at top left, rgba(137,152,120,0.24), transparent 35%),
-            radial-gradient(circle at bottom right, rgba(127,142,109,0.16), transparent 30%),
-            #121113;
-          color: #f7f7f2;
-        }
-        .desktop-google-auth-card {
-          width: min(100%, 460px);
-          padding: 32px;
-          border-radius: 24px;
-          background: rgba(18,17,19,0.86);
-          border: 1px solid rgba(247,247,242,0.14);
-          box-shadow: 0 24px 64px rgba(0,0,0,0.35);
-        }
-        .desktop-google-auth-kicker {
-          display: inline-flex;
-          margin-bottom: 12px;
-          padding: 5px 10px;
-          border-radius: 999px;
-          font-size: 0.72rem;
-          letter-spacing: 0.12em;
-          text-transform: uppercase;
-          color: #899878;
-          border: 1px solid rgba(137,152,120,0.35);
-          background: rgba(137,152,120,0.12);
-        }
-        .desktop-google-auth-card h1 {
-          margin: 0;
-          font-size: clamp(2rem, 4vw, 2.5rem);
-          letter-spacing: -0.05em;
-        }
-        .desktop-google-auth-card p {
-          margin: 12px 0 0;
-          color: rgba(247,247,242,0.68);
-          line-height: 1.6;
-        }
-        .desktop-google-auth-status,
-        .desktop-google-auth-error {
-          display: flex;
-          align-items: center;
-          gap: 8px;
-          margin-top: 18px;
-          padding: 12px 14px;
-          border-radius: 12px;
-          border: 1px solid rgba(247,247,242,0.12);
-          background: rgba(247,247,242,0.06);
-        }
-        .desktop-google-auth-error {
-          color: #f87171;
-          border-color: rgba(239,68,68,0.22);
-          background: rgba(239,68,68,0.12);
-        }
-        .desktop-google-auth-spinner {
-          animation: desktop-google-auth-spin 0.9s linear infinite;
-        }
-        .desktop-google-auth-form {
-          display: flex;
-          flex-direction: column;
-          gap: 14px;
-          margin-top: 24px;
-        }
-        .desktop-google-auth-form label {
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
-        }
-        .desktop-google-auth-form span {
-          font-size: 0.78rem;
-          color: rgba(247,247,242,0.72);
-          text-transform: uppercase;
-          letter-spacing: 0.06em;
-        }
-        .desktop-google-auth-form input {
-          height: 46px;
-          padding: 0 14px;
-          border-radius: 12px;
-          border: 1px solid rgba(247,247,242,0.16);
-          background: rgba(247,247,242,0.06);
-          color: #f7f7f2;
-        }
-        .desktop-google-auth-form button {
-          width: 100%;
-          height: 48px;
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          gap: 10px;
-          border-radius: 14px;
-          border: 1px solid rgba(247,247,242,0.14);
-          background: rgba(247,247,242,0.08);
-          color: #f7f7f2;
-          font-size: 0.95rem;
-          font-weight: 600;
-          cursor: pointer;
-        }
-        @keyframes desktop-google-auth-spin {
-          from { transform: rotate(0deg); }
-          to { transform: rotate(360deg); }
-        }
-      `}</style>
     </main>
   );
 }

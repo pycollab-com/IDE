@@ -1,12 +1,13 @@
 import os
 import threading
+import time
+from urllib.parse import urlparse
 
 from webauthn import (
     generate_registration_options,
     verify_registration_response,
     generate_authentication_options,
     verify_authentication_response,
-    options_to_json,
 )
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
@@ -41,36 +42,51 @@ def get_rp_id(request_host: str | None = None) -> str:
 def get_rp_origin(request_origin: str | None = None, request_host: str | None = None) -> str:
     """Return the effective Relying Party origin(s).
 
-    If ``WEBAUTHN_RP_ORIGIN`` is set it is returned directly.  Otherwise the
-    origin is derived from the request so that passkeys work on any deployment
-    domain without extra configuration.
+    ``WEBAUTHN_RP_ORIGIN`` wins when set. Otherwise the browser's ``Origin``
+    header is used, but only when it names the same host the request was sent
+    to, so the expected origin and RP ID can't be pulled apart.
     """
     if _ENV_RP_ORIGIN:
         return _ENV_RP_ORIGIN
-    if request_origin:
+    # Compare hostnames: WebAuthn binds to the RP ID (a hostname), and in local
+    # dev the page and API run on different ports.
+    if request_origin and request_host and urlparse(request_origin).hostname == get_rp_id(request_host):
         return request_origin
-    if request_host:
-        # Best-effort: assume https unless it looks like localhost dev
-        host_no_port = request_host.split(":")[0]
-        scheme = "http" if host_no_port in ("localhost", "127.0.0.1") else "https"
-        return f"{scheme}://{request_host}"
-    return "http://localhost"
+    raise ValueError("Passkey request origin does not match its host")
 
-# Thread-safe in-memory challenge store (maps user_id -> challenge bytes).
+# Thread-safe in-memory challenge store (key -> (challenge, issued_at)).
 # Suitable for single-process deployments. For multi-process deployments
 # (e.g. gunicorn with multiple workers), use Redis or database-backed storage.
-_challenges: dict[int | str, bytes] = {}
+CHALLENGE_TTL_SECONDS = 300
+MAX_PENDING_CHALLENGES = 10000
+_challenges: dict[int | str, tuple[bytes, float]] = {}
 _challenges_lock = threading.Lock()
 
 
+def _prune_challenges(now: float) -> None:
+    expired = [key for key, (_, issued) in _challenges.items() if now - issued > CHALLENGE_TTL_SECONDS]
+    for key in expired:
+        _challenges.pop(key, None)
+    overflow = len(_challenges) - MAX_PENDING_CHALLENGES
+    if overflow > 0:
+        oldest = sorted(_challenges, key=lambda key: _challenges[key][1])[:overflow]
+        for key in oldest:
+            _challenges.pop(key, None)
+
+
 def store_challenge(key: int | str, challenge: bytes) -> None:
+    now = time.monotonic()
     with _challenges_lock:
-        _challenges[key] = challenge
+        _prune_challenges(now)
+        _challenges[key] = (challenge, now)
 
 
 def get_challenge(key: int | str) -> bytes | None:
     with _challenges_lock:
-        return _challenges.pop(key, None)
+        entry = _challenges.pop(key, None)
+    if entry is None or time.monotonic() - entry[1] > CHALLENGE_TTL_SECONDS:
+        return None
+    return entry[0]
 
 
 def create_registration_options(user_id: int, username: str, display_name: str, existing_credential_ids: list[bytes], request_host: str | None = None):

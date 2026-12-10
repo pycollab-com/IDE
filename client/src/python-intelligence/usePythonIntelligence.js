@@ -475,6 +475,10 @@ function createSignatureExtension(service, getProjectState) {
     }
 
     update(update) {
+      if (update.view.composing) {
+        this.hide();
+        return;
+      }
       // The completion popup already lists the parameters as you fill a call, so
       // the signature hint would just overlap it. Yield to the popup entirely.
       if (completionStatus(update.state) === "active") {
@@ -552,6 +556,10 @@ function createSignatureExtension(service, getProjectState) {
     }
 
     async query() {
+      if (this.view.composing) {
+        this.hide();
+        return;
+      }
       if (completionStatus(this.view.state) === "active") {
         this.hide();
         return;

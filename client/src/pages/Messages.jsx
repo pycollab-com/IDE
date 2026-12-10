@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import PartySocket from "partysocket";
-import { io } from "socket.io-client";
-import api, { API_BASE } from "../api";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
+import api from "../api";
+import { track } from "../analytics";
+import { connectMessagingSocket } from "../messaging/messagingSocket";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   FiMessageCircle,
   FiUser,
@@ -16,41 +16,18 @@ import {
   FiArrowDown,
   FiChevronLeft,
 } from "react-icons/fi";
-import VerifiedBadge from "../components/VerifiedBadge";
+import Modal from "../components/Modal";
+import TeamBadge from "../components/TeamBadge";
 import { Skeleton, SkeletonText } from "../components/Skeleton";
 import { skeletonDebugEnabled } from "../utils/skeletonDebug";
 import { loadStoredUser } from "../session";
-import { toProfilePath } from "../utils/profileLinks";
+import { avatarUrl, toProfilePath } from "../utils/profileLinks";
 import { motion } from "framer-motion";
-
-const REALTIME_PARTY = import.meta.env.VITE_PARTYKIT_PARTY || "messages";
-const REALTIME_HOST = import.meta.env.VITE_PARTYKIT_HOST || (typeof window !== "undefined" ? window.location.host : "");
+import { confirmDialog } from "../ui/dialogs";
+import usePageTitle from "../ui/usePageTitle";
+import { parseServerTime } from "../utils/relativeTime";
 
 const previewText = (text = "") => text.trim().replace(/\s+/g, " ").slice(0, 120);
-
-const messageKey = (message) => message?.client_message_id || message?.id;
-
-const toTimestamp = (value) => {
-  const parsed = Date.parse(value || "");
-  return Number.isNaN(parsed) ? 0 : parsed;
-};
-
-const mergeMessageLists = (current = [], incoming = []) => {
-  const map = new Map();
-  current.forEach((message) => {
-    if (!message) return;
-    map.set(messageKey(message), message);
-  });
-  incoming.forEach((message) => {
-    if (!message) return;
-    map.set(messageKey(message), message);
-  });
-  const merged = Array.from(map.values());
-  merged.sort((a, b) => toTimestamp(a.created_at) - toTimestamp(b.created_at));
-  return merged;
-};
-
-const upsertMessage = (current = [], incoming) => mergeMessageLists(current, incoming ? [incoming] : []);
 
 function MessageListSkeleton() {
   return (
@@ -121,6 +98,7 @@ export default function Messages({ user }) {
   const navigate = useNavigate();
   const { conversationId: routeConversationId } = useParams();
   const currentUser = user || loadStoredUser();
+  usePageTitle("Messages");
   const showSkeletons = skeletonDebugEnabled();
   const [inbox, setInbox] = useState([]);
   const [requests, setRequests] = useState([]);
@@ -148,11 +126,9 @@ export default function Messages({ user }) {
   const [pendingUnreadCount, setPendingUnreadCount] = useState(0);
 
   const socketRef = useRef(null);
-  const realtimeSocketRef = useRef(null);
   const activeConversationRef = useRef(null);
   const currentUserRef = useRef(currentUser);
   const conversationDetailRef = useRef(null);
-  const hydratedRoomsRef = useRef(new Set());
   const typingThrottleRef = useRef({ lastSent: 0, timeoutId: null });
   const messagesEndRef = useRef(null);
   const messagesContainerRef = useRef(null);
@@ -175,12 +151,6 @@ export default function Messages({ user }) {
     conversationDetailRef.current = conversationDetail;
   }, [conversationDetail]);
 
-  const sendRealtimeMessage = useCallback((payload) => {
-    const socket = realtimeSocketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
-    socket.send(JSON.stringify(payload));
-  }, []);
-
   const loadInbox = useCallback(async () => {
     if (!inboxLoadedRef.current) setLoadingInbox(true);
     try {
@@ -199,7 +169,7 @@ export default function Messages({ user }) {
       setPresenceMap((prev) => ({ ...prev, ...presenceUpdates }));
     } catch (err) {
       console.error(err);
-      setError("Failed to load inbox.");
+      setError("Couldn't load inbox.");
     } finally {
       inboxLoadedRef.current = true;
       setLoadingInbox(false);
@@ -214,7 +184,7 @@ export default function Messages({ user }) {
       setRequests(res.data);
     } catch (err) {
       console.error(err);
-      setError("Failed to load requests.");
+      setError("Couldn't load requests.");
     } finally {
       requestsLoadedRef.current = true;
       setLoadingRequests(false);
@@ -232,7 +202,7 @@ export default function Messages({ user }) {
       loadInbox();
     } catch (err) {
       console.error(err);
-      setError("Unable to open conversation.");
+      setError("Couldn't open conversation.");
       setConversationDetail(null);
     } finally {
       setLoadingThread(false);
@@ -278,6 +248,7 @@ export default function Messages({ user }) {
     }
     const timer = setTimeout(async () => {
       setSearchLoading(true);
+      track("search", { surface: "messages" });
       try {
         const res = await api.get(`/users/search?q=${encodeURIComponent(searchQuery.trim())}`);
         const filtered = res.data.filter((u) => u.id !== currentUser?.id);
@@ -293,23 +264,22 @@ export default function Messages({ user }) {
   }, [searchQuery, newMessageOpen, currentUser?.id]);
 
   useEffect(() => {
-    const token = localStorage.getItem("token");
-    if (!token) return;
-    const socket = io(`${API_BASE}/messages`, {
-      path: "/socket.io",
-      transports: ["websocket"],
-      auth: { token },
-      forceNew: true,
-      multiplex: false,
-    });
+    const socket = connectMessagingSocket();
+    if (!socket) return undefined;
     socketRef.current = socket;
+    const handlers = [];
+    const on = (event, handler) => {
+      socket.on(event, handler);
+      handlers.push([event, handler]);
+    };
+    // A reconnect gets a new server session, which has left every room.
+    on("connect", () => {
+      if (activeConversationRef.current) {
+        socket.emit("join_conversation", { conversation_id: activeConversationRef.current });
+      }
+    });
 
-    const heartbeat = setInterval(() => {
-      socket.emit("presence:heartbeat");
-    }, 25000);
-    socket.emit("presence:heartbeat");
-
-    socket.on("presence:update", (payload) => {
+    on("presence:update", (payload) => {
       if (!payload?.user_id) return;
       setPresenceMap((prev) => ({
         ...prev,
@@ -320,18 +290,18 @@ export default function Messages({ user }) {
       }));
     });
 
-    socket.on("conversation:new", () => {
+    on("conversation:new", () => {
       loadInbox();
       loadRequests();
     });
-    socket.on("conversation:accepted", (payload) => {
+    on("conversation:accepted", (payload) => {
       loadInbox();
       loadRequests();
       if (payload?.conversation_id === activeConversationRef.current) {
         refreshConversation(payload.conversation_id);
       }
     });
-    socket.on("conversation:removed", (payload) => {
+    on("conversation:removed", (payload) => {
       if (payload?.conversation_id === activeConversationRef.current) {
         setConversationDetail(null);
         setActiveConversationId(null);
@@ -340,7 +310,7 @@ export default function Messages({ user }) {
       loadInbox();
       loadRequests();
     });
-    socket.on("conversation:blocked", () => {
+    on("conversation:blocked", () => {
       if (activeConversationRef.current) {
         setConversationDetail(null);
         setActiveConversationId(null);
@@ -349,12 +319,12 @@ export default function Messages({ user }) {
       loadInbox();
       loadRequests();
     });
-    socket.on("conversation:unblocked", () => {
+    on("conversation:unblocked", () => {
       loadInbox();
       loadRequests();
     });
 
-    socket.on("message:new", (payload) => {
+    on("message:new", (payload) => {
       if (!payload?.conversation_id || !payload?.message) return;
       const isIncoming = payload.message.sender_id !== currentUserRef.current?.id;
       const isActive = payload.conversation_id === activeConversationRef.current;
@@ -394,18 +364,18 @@ export default function Messages({ user }) {
       }
     });
 
-    socket.on("typing:start", (payload) => {
+    on("typing:start", (payload) => {
       if (!payload?.conversation_id || payload.user_id === currentUserRef.current?.id) return;
       setTypingMap((prev) => ({ ...prev, [payload.conversation_id]: true }));
     });
-    socket.on("typing:stop", (payload) => {
+    on("typing:stop", (payload) => {
       if (!payload?.conversation_id) return;
       setTypingMap((prev) => ({ ...prev, [payload.conversation_id]: false }));
     });
 
     return () => {
-      clearInterval(heartbeat);
-      socket.disconnect();
+      handlers.forEach(([event, handler]) => socket.off(event, handler));
+      socketRef.current = null;
     };
   }, [loadInbox, loadRequests, refreshConversation, navigate]);
 
@@ -416,126 +386,6 @@ export default function Messages({ user }) {
       socketRef.current?.emit("leave_conversation", { conversation_id: activeConversationId });
     };
   }, [activeConversationId]);
-
-  useEffect(() => {
-    const conversationId = activeConversationId;
-    const detail = conversationDetail;
-    if (
-      !conversationId ||
-      !detail ||
-      detail.conversation?.id !== conversationId ||
-      detail.block_state === "blocked_by_me"
-    ) {
-      if (realtimeSocketRef.current) {
-        realtimeSocketRef.current.close();
-        realtimeSocketRef.current = null;
-      }
-      return;
-    }
-
-    const socket = new PartySocket({
-      party: REALTIME_PARTY,
-      room: conversationId,
-      ...(REALTIME_HOST ? { host: REALTIME_HOST } : {}),
-    });
-    realtimeSocketRef.current = socket;
-    const handleOpen = () => {
-      const latestDetail = conversationDetailRef.current;
-      if (!latestDetail || latestDetail.conversation?.id !== conversationId) return;
-      if (hydratedRoomsRef.current.has(conversationId)) return;
-      sendRealtimeMessage({
-        type: "hydrate",
-        messages: latestDetail.messages || [],
-      });
-      hydratedRoomsRef.current.add(conversationId);
-    };
-
-    const handleMessage = (event) => {
-      let payload;
-      try {
-        payload = JSON.parse(event.data);
-      } catch (err) {
-        console.error(err);
-        return;
-      }
-      if (!payload || typeof payload !== "object") return;
-
-      if (payload.type === "all") {
-        const incoming = Array.isArray(payload.messages) ? payload.messages : [];
-        setConversationDetail((prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            messages: mergeMessageLists(prev.messages, incoming),
-          };
-        });
-        return;
-      }
-
-      if (payload.type === "add" || payload.type === "update") {
-        const message = payload.message;
-        if (!message) return;
-        const messageConversationId = message.conversation_id || conversationId;
-        if (messageConversationId !== activeConversationRef.current) return;
-
-        const isIncoming = message.sender_id !== currentUserRef.current?.id;
-        const isActive = messageConversationId === activeConversationRef.current;
-        updateInboxPreview(messageConversationId, message.body, message.created_at, { isIncoming, isActive });
-        updateRequestPreview(messageConversationId, message.body, message.created_at);
-
-        if (isActive) {
-          setConversationDetail((prev) => {
-            if (!prev) return prev;
-            const updatedMessages = upsertMessage(prev.messages, message);
-            return {
-              ...prev,
-              conversation: {
-                ...prev.conversation,
-                last_message_preview: previewText(message.body),
-                last_message_at: message.created_at,
-              },
-              messages: updatedMessages,
-            };
-          });
-          if (isIncoming) {
-            refreshConversation(messageConversationId);
-          }
-        }
-      }
-    };
-
-    socket.addEventListener("open", handleOpen);
-    socket.addEventListener("message", handleMessage);
-
-    return () => {
-      socket.removeEventListener("open", handleOpen);
-      socket.removeEventListener("message", handleMessage);
-      socket.close();
-      if (realtimeSocketRef.current === socket) {
-        realtimeSocketRef.current = null;
-      }
-    };
-  }, [activeConversationId, conversationDetail?.conversation?.id, conversationDetail?.block_state, refreshConversation, sendRealtimeMessage]);
-
-  useEffect(() => {
-    const conversationId = activeConversationId;
-    const detail = conversationDetail;
-    if (
-      !conversationId ||
-      !detail ||
-      detail.conversation?.id !== conversationId ||
-      hydratedRoomsRef.current.has(conversationId)
-    ) {
-      return;
-    }
-    const socket = realtimeSocketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
-    sendRealtimeMessage({
-      type: "hydrate",
-      messages: detail.messages || [],
-    });
-    hydratedRoomsRef.current.add(conversationId);
-  }, [activeConversationId, conversationDetail?.conversation?.id, conversationDetail?.messages?.length, sendRealtimeMessage]);
 
   useEffect(() => {
     const conversationId = conversationDetail?.conversation?.id;
@@ -576,24 +426,10 @@ export default function Messages({ user }) {
   const typingActive = activeConversationId ? typingMap[activeConversationId] : false;
   const hasActiveConversation = Boolean(activeConversationId);
 
-  const parseTimestamp = (iso) => {
-    if (!iso) return null;
-    if (iso.endsWith("Z") || iso.match(/[+-]\d{2}:\d{2}$/)) {
-      return new Date(iso);
-    }
-    return new Date(`${iso}Z`);
-  };
-
   const formatTimestamp = (iso) => {
-    const date = parseTimestamp(iso);
+    const date = parseServerTime(iso);
     if (!date) return "";
     return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(date);
-  };
-
-  const resolveAvatar = (path) => {
-    if (!path) return null;
-    if (path.startsWith("http") || path.startsWith("data:")) return path;
-    return `${API_BASE}${path}`;
   };
 
   const updateInboxPreview = (conversationId, body, createdAt, options = {}) => {
@@ -724,7 +560,7 @@ export default function Messages({ user }) {
       navigate(`/messages/${res.data.conversation.id}`);
     } catch (err) {
       console.error(err);
-      setNewMessageError("Unable to start conversation.");
+      setNewMessageError("Couldn't start conversation.");
     } finally {
       setNewMessageSending(false);
     }
@@ -790,7 +626,6 @@ export default function Messages({ user }) {
         }
         return updated;
       });
-      sendRealtimeMessage({ type: "add", message: res.data });
       setMessageBody("");
       loadInbox();
       if (conversationDetail?.conversation?.status === "pending") {
@@ -799,7 +634,7 @@ export default function Messages({ user }) {
       socketRef.current?.emit("typing:stop", { conversation_id: activeConversationId });
     } catch (err) {
       console.error(err);
-      setError("Unable to send message.");
+      setError("Couldn't send message.");
     } finally {
       isSendingRef.current = false;
       setIsSending(false);
@@ -818,7 +653,7 @@ export default function Messages({ user }) {
       loadRequests();
     } catch (err) {
       console.error(err);
-      setError("Unable to accept request.");
+      setError("Couldn't accept request.");
     }
   };
 
@@ -835,12 +670,22 @@ export default function Messages({ user }) {
       loadRequests();
     } catch (err) {
       console.error(err);
-      setError("Unable to decline request.");
+      setError("Couldn't decline request.");
     }
   };
 
   const handleBlockToggle = async () => {
     if (!activeOtherUser) return;
+    setMenuOpen(false);
+    if (conversationDetail?.block_state !== "blocked_by_me") {
+      const confirmed = await confirmDialog({
+        title: `Block ${activeOtherUser.display_name}?`,
+        message: "They won't be able to message you, and this conversation is hidden. You can unblock them later.",
+        confirmLabel: "Block",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
     try {
       if (conversationDetail?.block_state === "blocked_by_me") {
         await api.post(`/users/${activeOtherUser.id}/unblock`);
@@ -856,7 +701,7 @@ export default function Messages({ user }) {
       loadRequests();
     } catch (err) {
       console.error(err);
-      setError("Unable to update block status.");
+      setError("Couldn't update block status.");
     }
   };
 
@@ -898,15 +743,17 @@ export default function Messages({ user }) {
         ? "Request sent"
         : conversation.last_message_preview || "No messages yet";
     return (
-      <motion.div
+      <motion.button
+        type="button"
         key={conversation.id}
         className={`message-item ${isActive ? "active" : ""}`}
         onClick={() => handleSelectConversation(conversation.id)}
+        aria-current={isActive ? "true" : undefined}
         whileHover={{ y: -2 }}
       >
         <div className="message-avatar">
           {other_user.profile_picture_path ? (
-            <img src={resolveAvatar(other_user.profile_picture_path)} alt="avatar" />
+            <img src={avatarUrl(other_user.profile_picture_path)} alt="" />
           ) : (
             <FiUser />
           )}
@@ -916,7 +763,7 @@ export default function Messages({ user }) {
           <div className="message-row">
             <div className="message-name">
               {other_user.display_name}
-              {other_user.is_admin && <VerifiedBadge size={14} />}
+              {other_user.is_admin && <TeamBadge size={14} />}
             </div>
             <div className="message-time">{formatTimestamp(conversation.last_message_at || conversation.created_at)}</div>
           </div>
@@ -924,8 +771,8 @@ export default function Messages({ user }) {
             {block_state === "blocked_by_me" && <FiLock size={12} />} {preview}
           </div>
         </div>
-        {unread_count > 0 && <div className="unread-badge">{unread_count}</div>}
-      </motion.div>
+        {unread_count > 0 && <div className="unread-badge" aria-label={`${unread_count} unread`}>{unread_count}</div>}
+      </motion.button>
     );
   };
 
@@ -933,15 +780,17 @@ export default function Messages({ user }) {
     const { conversation, other_user, preview_message, last_message_at } = item;
     const isActive = conversation.id === activeConversationId;
     return (
-      <motion.div
+      <motion.button
+        type="button"
         key={conversation.id}
         className={`message-item ${isActive ? "active" : ""}`}
         onClick={() => handleSelectConversation(conversation.id)}
+        aria-current={isActive ? "true" : undefined}
         whileHover={{ y: -2 }}
       >
         <div className="message-avatar">
           {other_user.profile_picture_path ? (
-            <img src={resolveAvatar(other_user.profile_picture_path)} alt="avatar" />
+            <img src={avatarUrl(other_user.profile_picture_path)} alt="" />
           ) : (
             <FiUser />
           )}
@@ -950,13 +799,13 @@ export default function Messages({ user }) {
           <div className="message-row">
             <div className="message-name">
               {other_user.display_name}
-              {other_user.is_admin && <VerifiedBadge size={14} />}
+              {other_user.is_admin && <TeamBadge size={14} />}
             </div>
             <div className="message-time">{formatTimestamp(last_message_at)}</div>
           </div>
           <div className="message-preview">{preview_message || "Message request"}</div>
         </div>
-      </motion.div>
+      </motion.button>
     );
   };
 
@@ -966,7 +815,7 @@ export default function Messages({ user }) {
         <div className="panel-header messages-header">
           <div className="messages-title">
             <FiMessageCircle /> Messages
-            <button className="icon-btn new-message-btn" onClick={handleOpenNewMessage}>
+            <button className="icon-btn new-message-btn" onClick={handleOpenNewMessage} aria-label="New message" title="New message">
               <FiPlus />
             </button>
           </div>
@@ -1015,43 +864,29 @@ export default function Messages({ user }) {
           <div className="thread-content">
             <div className="panel-header thread-header">
               <div className="thread-user">
-                <button className="icon-btn thread-back-btn" onClick={handleBackToList}>
+                <button className="icon-btn thread-back-btn" onClick={handleBackToList} aria-label="Back to conversations">
                   <FiChevronLeft />
                 </button>
-                <div
-                  className="message-avatar large clickable"
-                  onClick={() => {
-                    if (!activeOtherUser) return;
-                    const path = toProfilePath(activeOtherUser);
-                    if (path) navigate(path);
-                  }}
-                >
+                <Link to={toProfilePath(activeOtherUser) || "#"} className="message-avatar large clickable" aria-label={`${activeOtherUser?.display_name}'s profile`}>
                   {activeOtherUser?.profile_picture_path ? (
-                    <img src={resolveAvatar(activeOtherUser.profile_picture_path)} alt="avatar" />
+                    <img src={avatarUrl(activeOtherUser.profile_picture_path)} alt="" />
                   ) : (
                     <FiUser />
                   )}
                   {presenceKnown && <span className={`online-dot ${isOnline ? "online" : ""}`} />}
-                </div>
+                </Link>
                 <div>
-                  <div
-                    className="thread-name clickable"
-                    onClick={() => {
-                      if (!activeOtherUser) return;
-                      const path = toProfilePath(activeOtherUser);
-                      if (path) navigate(path);
-                    }}
-                  >
+                  <Link to={toProfilePath(activeOtherUser) || "#"} className="thread-name clickable">
                     {activeOtherUser?.display_name}
-                    {activeOtherUser?.is_admin && <VerifiedBadge size={14} />}
-                  </div>
+                    {activeOtherUser?.is_admin && <TeamBadge size={14} />}
+                  </Link>
                   <div className="thread-status">
                     {presenceKnown && (isOnline ? "Online" : "Offline")}
                     {presenceKnown && presence?.last_seen_at && !isOnline && (
                       <span> · Last active {formatTimestamp(presence.last_seen_at)}</span>
                     )}
-                    {isPending && <span className="thread-pending"> · Pending</span>}
-                    {typingActive && !isPending && <span className="thread-typing"> · Typing...</span>}
+                    {isPending && <span className="thread-pending"> · Request pending</span>}
+                    {typingActive && !isPending && <span className="thread-typing"> · Typing…</span>}
                   </div>
                 </div>
               </div>
@@ -1066,21 +901,26 @@ export default function Messages({ user }) {
                     </button>
                   </div>
                 )}
-                <button className="icon-btn" onClick={() => setMenuOpen((prev) => !prev)}>
-                  <FiMoreVertical />
-                </button>
-                {menuOpen && (
-                  <div className="thread-menu">
-                    {activeOtherUser?.is_admin ? (
-                      <button className="menu-item" disabled>
-                        Admins cannot be blocked
-                      </button>
-                    ) : (
-                      <button className="menu-item" onClick={handleBlockToggle}>
-                        {conversationDetail?.block_state === "blocked_by_me" ? "Unblock user" : "Block user"}
-                      </button>
+                {/* PyCollab staff can't be blocked, so there's nothing to put in their menu. */}
+                {!activeOtherUser?.is_admin && (
+                  <>
+                    <button
+                      className="icon-btn"
+                      onClick={() => setMenuOpen((prev) => !prev)}
+                      aria-label="Conversation options"
+                      aria-haspopup="menu"
+                      aria-expanded={menuOpen}
+                    >
+                      <FiMoreVertical />
+                    </button>
+                    {menuOpen && (
+                      <div className="menu-panel" role="menu">
+                        <button className="menu-item" role="menuitem" onClick={handleBlockToggle}>
+                          {conversationDetail?.block_state === "blocked_by_me" ? "Unblock" : "Block"} {activeOtherUser?.display_name}
+                        </button>
+                      </div>
                     )}
-                  </div>
+                  </>
                 )}
               </div>
             </div>
@@ -1120,35 +960,36 @@ export default function Messages({ user }) {
                 </div>
               )}
 
-              {!isPending && canSend && (
+              {canSend && (!isPending || isRequester) && (
                 <form className="thread-input" onSubmit={handleSend}>
-                  <input
-                    className="input"
-                    placeholder="Type a message..."
-                    value={messageBody}
-                    onChange={(e) => handleTypingChange(e.target.value)}
-                    onBlur={handleTypingBlur}
-                    disabled={isSending}
-                  />
-                  <button className="btn-primary" type="submit" disabled={isSending || !messageBody.trim()}>
-                    <FiSend />
-                  </button>
-                </form>
-              )}
-
-              {isPending && isRequester && canSend && (
-                <form className="thread-input" onSubmit={handleSend}>
-                  <input
-                    className="input"
-                    placeholder="Send your one request message..."
-                    value={messageBody}
-                    onChange={(e) => handleTypingChange(e.target.value)}
-                    onBlur={handleTypingBlur}
-                    disabled={isSending}
-                  />
-                  <button className="btn-primary" type="submit" disabled={isSending || !messageBody.trim()}>
-                    <FiSend />
-                  </button>
+                  {isPending && (
+                    <p className="thread-input-hint">
+                      This is a message request. You can send one message; you can send more once they accept.
+                    </p>
+                  )}
+                  <div className="thread-input-row">
+                    <textarea
+                      className="input thread-textarea"
+                      rows={1}
+                      placeholder={isPending ? "Introduce yourself…" : "Message…"}
+                      aria-label="Message"
+                      value={messageBody}
+                      onChange={(e) => handleTypingChange(e.target.value)}
+                      onKeyDown={(e) => {
+                        // Enter sends; Shift+Enter starts a new line.
+                        // isComposing: Enter confirming an IME candidate (e.g. Japanese input) isn't "send".
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          handleSend(e);
+                        }
+                      }}
+                      onBlur={handleTypingBlur}
+                      disabled={isSending}
+                    />
+                    <button className="btn" type="submit" disabled={isSending || !messageBody.trim()} aria-label="Send">
+                      <FiSend />
+                    </button>
+                  </div>
                 </form>
               )}
             </div>
@@ -1156,86 +997,84 @@ export default function Messages({ user }) {
         )}
       </div>
 
-      {newMessageOpen && (
-        <div className="modal-overlay messages-modal" onClick={handleCloseNewMessage}>
-          <motion.div
-            className="modal-card messages-modal-card"
-            onClick={(event) => event.stopPropagation()}
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 20 }}
-          >
-            <div className="messages-modal-header">
-              <h3>New message</h3>
-              <button className="icon-btn" onClick={handleCloseNewMessage}>
-                <FiX />
-              </button>
-            </div>
-            <div className="messages-modal-body">
-              <div className="messages-search">
-                <FiSearch />
-                <input
-                  className="input"
-                  placeholder="Search users..."
-                  value={searchQuery}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    setSelectedUser(null);
-                  }}
-                />
-              </div>
-              {(searchLoading || showSkeletons) && <UserSearchSkeleton />}
-              {!searchLoading && !showSkeletons && searchResults.length === 0 && searchQuery && (
-                <div className="messages-empty">No users found.</div>
-              )}
-              {!searchLoading && !showSkeletons && (
-                <div className="messages-search-results">
-                  {searchResults.map((result) => (
-                  <button
-                    key={result.id}
-                    className={`search-result ${selectedUser?.id === result.id ? "active" : ""}`}
-                    onClick={() => {
-                      setSelectedUser(result);
-                      setNewMessageError("");
-                    }}
-                  >
-                    <div className="message-avatar">
-                      {result.profile_picture_path ? (
-                        <img src={resolveAvatar(result.profile_picture_path)} alt="avatar" />
-                      ) : (
-                        <FiUser />
-                      )}
-                    </div>
-                    <div className="message-meta">
-                      <div className="message-name">
-                        {result.display_name}
-                        {result.is_admin && <VerifiedBadge size={14} />}
-                      </div>
-                      <div className="message-preview">@{result.username}</div>
-                    </div>
-                  </button>
-                  ))}
-                </div>
-              )}
-              <textarea
-                className="input"
-                rows={3}
-                placeholder={selectedUser ? `Message @${selectedUser.username}...` : "Write your message..."}
-                value={newMessageText}
-                onChange={(e) => setNewMessageText(e.target.value)}
-              />
-              {newMessageError && <div className="messages-error">{newMessageError}</div>}
-              <button
-                className="btn-primary"
-                onClick={handleStartConversation}
-                disabled={newMessageSending || !selectedUser || !newMessageText.trim()}
-              >
-                {newMessageSending ? "Sending..." : "Send message"}
-              </button>
-            </div>
-          </motion.div>
+      <Modal
+        open={newMessageOpen}
+        onClose={handleCloseNewMessage}
+        label="New message"
+        overlayClassName="messages-modal"
+        className="modal-card messages-modal-card"
+      >
+        <div className="messages-modal-header">
+          <h3>New message</h3>
+          <button className="icon-btn" onClick={handleCloseNewMessage} aria-label="Close">
+            <FiX />
+          </button>
         </div>
-      )}
+        <div className="messages-modal-body">
+          <div className="messages-search">
+            <FiSearch />
+            <input
+              className="input"
+              placeholder="Search by name or username…"
+              aria-label="Search people"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setSelectedUser(null);
+              }}
+            />
+          </div>
+          {(searchLoading || showSkeletons) && <UserSearchSkeleton />}
+          {!searchLoading && !showSkeletons && searchResults.length === 0 && searchQuery && (
+            <div className="messages-empty">No one matches that search.</div>
+          )}
+          {!searchLoading && !showSkeletons && (
+            <div className="messages-search-results">
+              {searchResults.map((result) => (
+              <button
+                key={result.id}
+                className={`search-result ${selectedUser?.id === result.id ? "active" : ""}`}
+                onClick={() => {
+                  setSelectedUser(result);
+                  setNewMessageError("");
+                }}
+              >
+                <div className="message-avatar">
+                  {result.profile_picture_path ? (
+                    <img src={avatarUrl(result.profile_picture_path)} alt="" />
+                  ) : (
+                    <FiUser />
+                  )}
+                </div>
+                <div className="message-meta">
+                  <div className="message-name">
+                    {result.display_name}
+                    {result.is_admin && <TeamBadge size={14} />}
+                  </div>
+                  <div className="message-preview">@{result.username}</div>
+                </div>
+              </button>
+              ))}
+            </div>
+          )}
+          <textarea
+            className="input"
+            rows={3}
+            placeholder={selectedUser ? `Message @${selectedUser.username}…` : "Pick someone above, then write your message…"}
+            aria-label="Message"
+            value={newMessageText}
+            onChange={(e) => setNewMessageText(e.target.value)}
+          />
+          {newMessageError && <div className="messages-error">{newMessageError}</div>}
+          <button
+            className="btn"
+            onClick={handleStartConversation}
+            disabled={newMessageSending || !selectedUser || !newMessageText.trim()}
+          >
+            {newMessageSending ? "Sending…" : "Send message"}
+          </button>
+        </div>
+      </Modal>
     </div>
   );
 }

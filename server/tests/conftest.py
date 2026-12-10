@@ -1,6 +1,11 @@
 import os
-import uuid
+import tempfile
 
+# Never let a test module that doesn't pick its own database fall through to the
+# developer's server/app.db.
+_TEST_ROOT = tempfile.mkdtemp(prefix="pycollab-tests-")
+os.environ.setdefault("DATABASE_URL", f"sqlite:///{_TEST_ROOT}/test.db")
+os.environ.setdefault("PYCOLLAB_UPLOADS_DIR", os.path.join(_TEST_ROOT, "uploads"))
 
 os.environ.setdefault(
     "SECRET_KEY",
@@ -8,8 +13,4 @@ os.environ.setdefault(
 )
 os.environ.setdefault("AUTH_RATE_LIMIT_PER_MINUTE", "100000")
 os.environ.setdefault("JOIN_CODE_RATE_LIMIT_PER_MINUTE", "100000")
-os.environ["DATABASE_URL"] = f"sqlite:////tmp/pycollab_test_suite_{uuid.uuid4().hex}.db"
-
-# Lock the application to one engine before test modules assign their
-# file-specific DATABASE_URL values during collection.
-import server.main  # noqa: E402,F401
+os.environ.setdefault("SOCKET_RATE_LIMIT_PER_SECOND", "100000")

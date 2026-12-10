@@ -19,6 +19,8 @@ const KIND_GROUP_LABELS = {
   distance: "Distance sensors",
   force: "Force sensors",
   motion: "Motion (IMU)",
+  device: "Color light matrices",
+  matrix: "Hub display",
 };
 
 const prettyButton = (name) =>
@@ -82,15 +84,22 @@ export default function HubReadings({ hub, onAction }) {
   const motion = hub?.motion || null;
   const buttons = Array.isArray(hub?.buttons) ? hub.buttons : [];
   const motionPort = motion ? { kind: "motion", port: "IMU", device: "Motion (IMU)", ...motion } : null;
+  const displayPort = Array.isArray(hub?.display)
+    ? { kind: "matrix", port: "5×5", device: "Hub light matrix", pixels: hub.display }
+    : null;
+  const hasSnapshot =
+    Boolean(motionPort || displayPort)
+    || buttons.length > 0
+    || ports.some((port) => port?.kind && port.kind !== "empty");
 
   // Everything reporting a secondary reading feeds the customize groups: the
   // motion pseudo-port plus every populated port.
   const readingItems = useMemo(() => {
-    const items = motionPort ? [motionPort] : [];
+    const items = [motionPort, displayPort].filter(Boolean);
     for (const port of ports) if (port?.kind && port.kind !== "empty") items.push(port);
     return items;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ports, motion]);
+  }, [ports, motion, displayPort]);
 
   const customizeGroups = useMemo(() => {
     const byKind = new Map();
@@ -107,13 +116,13 @@ export default function HubReadings({ hub, onAction }) {
     }));
   }, [readingItems]);
 
-  if (!telemetryAvailable) {
+  if (!telemetryAvailable && !hasSnapshot) {
     return (
       <div className={`hub-panel-status ${hub?.telemetryError ? "error" : ""}`}>
         {hub?.telemetryError
           ? hub.telemetryError
           : hub?.hubRunning
-            ? "Live readings resume when the program stops."
+            ? "Waiting for live readings from the running program…"
             : "Reading connected ports…"}
       </div>
     );
@@ -121,6 +130,11 @@ export default function HubReadings({ hub, onAction }) {
 
   return (
     <div className="hub-readings">
+      {!telemetryAvailable && (
+        <div className="hub-panel-status error">
+          {hub?.telemetryError || "Showing the last hub snapshot while fresh readings reconnect."}
+        </div>
+      )}
       {customizeGroups.length > 0 && (
         <div className="hub-readings-bar">
           <button
@@ -199,6 +213,8 @@ export default function HubReadings({ hub, onAction }) {
           )}
         </div>
       )}
+
+      {displayPort && <PortCard port={displayPort} prefs={prefs} />}
 
       <div className="hub-panel-ports">
         {ports.map((port) => (

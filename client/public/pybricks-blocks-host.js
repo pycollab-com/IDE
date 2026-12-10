@@ -3,7 +3,7 @@ const HOST_SOURCE = "pycollab-pybricks-host";
 const VENDOR_BASE = "/vendor/pybricks-beta";
 const VENDOR_STATIC_BASE = `${VENDOR_BASE}/static`;
 const RUNTIME_URL = `${VENDOR_STATIC_BASE}/js/main.cfafc721.js`;
-const BLOCKLY_MEDIA_BASE = "https://beta.pybricks.com/static/blockly-media/";
+const BLOCKLY_MEDIA_BASE = "/blockly-media/";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const HIDDEN_RAIL_ICON_INDICES = new Set([0, 1, 3]);
 const trashAnimationObservers = new WeakMap();
@@ -74,12 +74,10 @@ const state = {
   initialized: false,
   currentReadOnly: false,
   remotePresence: [],
-  followPresence: null,
   localPointer: null,
   localFieldEdit: null,
   dragging: null,
   pointerTickAt: 0,
-  applyingFollowViewport: false,
   pendingWorkspaceUpdateSource: "",
   cleanupWorkspaceUi: () => {},
   chromeObserver: null,
@@ -393,45 +391,6 @@ function emitLocalPresence(partial = {}) {
   });
 }
 
-function applyFollowPresence(blockPresence) {
-  if (!state.workspace || !blockPresence) return;
-  const viewport = blockPresence.viewport;
-  const targetBlockId =
-    typeof blockPresence.activeBlockId === "string" && blockPresence.activeBlockId
-      ? blockPresence.activeBlockId
-      : Array.isArray(blockPresence.selectedBlockIds) && blockPresence.selectedBlockIds.length
-        ? blockPresence.selectedBlockIds[0]
-        : null;
-
-  state.applyingFollowViewport = true;
-  try {
-    if (viewport && Number.isFinite(viewport.scale) && viewport.scale > 0) {
-      const currentScale = Number.isFinite(state.workspace.scale) ? state.workspace.scale : 1;
-      if (Math.abs(currentScale - viewport.scale) > 0.001) {
-        state.workspace.setScale(viewport.scale);
-      }
-    }
-
-    if (
-      viewport &&
-      Number.isFinite(viewport.viewLeft) &&
-      Number.isFinite(viewport.viewTop) &&
-      typeof state.workspace.scroll === "function"
-    ) {
-      state.workspace.scroll(-viewport.viewLeft, -viewport.viewTop);
-    } else if (targetBlockId && typeof state.workspace.centerOnBlock === "function") {
-      state.workspace.centerOnBlock(targetBlockId, true);
-    }
-  } catch {
-    // Keep follow best-effort; failures should not break the editor.
-  } finally {
-    window.setTimeout(() => {
-      state.applyingFollowViewport = false;
-      renderRemotePresence();
-    }, 0);
-  }
-}
-
 function pointerPayloadFromEvent(event) {
   const rect = presenceLayer.getBoundingClientRect();
   return {
@@ -495,9 +454,7 @@ function attachWorkspaceUiListeners() {
         state: "dragging",
       };
     }
-    if (!state.applyingFollowViewport) {
-      emitLocalPresence();
-    }
+    emitLocalPresence();
     renderRemotePresence();
   };
 
@@ -761,11 +718,6 @@ window.addEventListener("message", async (event) => {
         if (message.payload?.documentId !== state.documentId) return;
         state.remotePresence = Array.isArray(message.payload.presence) ? message.payload.presence : [];
         renderRemotePresence();
-        break;
-      case "pybricks:follow-presence":
-        if (message.payload?.documentId !== state.documentId) return;
-        state.followPresence = message.payload.presence || null;
-        applyFollowPresence(state.followPresence);
         break;
       case "pybricks:resize":
         if (state.workspace) {

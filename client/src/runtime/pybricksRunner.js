@@ -5,6 +5,7 @@ import {
   getHubMonitorPrefix,
   getHubPortNames,
   parseHubMonitorPayload,
+  stabilizeHubPorts,
 } from "./pybricksHubMonitor.js";
 
 const PYBRICKS_SERVICE_UUID = "c5f50001-8280-46da-89f4-6d8051e4aeef";
@@ -114,7 +115,7 @@ function normalizeText(value, fallback = "") {
 
 function loadMpyCrossFactory() {
   if (typeof window === "undefined") {
-    return Promise.reject(new Error("PyBricks compiler requires a browser environment."));
+    return Promise.reject(new Error("Pybricks compiler requires a browser environment."));
   }
   if (typeof window.MpyCross === "function") {
     return Promise.resolve(window.MpyCross);
@@ -132,9 +133,9 @@ function loadMpyCrossFactory() {
         resolve(window.MpyCross);
         return;
       }
-      reject(new Error("Failed to load the PyBricks compiler bundle."));
+      reject(new Error("Failed to load the Pybricks compiler bundle."));
     };
-    script.onerror = () => reject(new Error("Failed to load the PyBricks compiler bundle."));
+    script.onerror = () => reject(new Error("Failed to load the Pybricks compiler bundle."));
     document.head.appendChild(script);
   });
 
@@ -817,6 +818,7 @@ export class PybricksRunner {
     this.monitorOutputWaiter = null;
     this.monitorRestartTimer = null;
     this.monitorRetryCount = 0;
+    this.portCorrectionState = new Map();
     this.connectionState = {
       connected: false,
       status: "disconnected",
@@ -881,7 +883,7 @@ export class PybricksRunner {
     try {
       await this.bootPromise;
     } catch (error) {
-      this._emit("onError", normalizeText(error?.message, "PyBricks compiler failed to initialize."));
+      this._emit("onError", normalizeText(error?.message, "Pybricks compiler failed to initialize."));
       throw error;
     } finally {
       this.bootPromise = null;
@@ -893,6 +895,7 @@ export class PybricksRunner {
       throw new Error("Runner is disposed.");
     }
     await this.init();
+    this.portCorrectionState.clear();
 
     const nextTransport =
       kind === "bluetooth"
@@ -947,6 +950,9 @@ export class PybricksRunner {
       this._emit("onStderr", `[pybricks] Connected to ${nextTransport.deviceName} via ${nextTransport.label}.\n`);
       void this._startHubMonitor();
     } catch (error) {
+      // A partial connect (e.g. GATT connected, service lookup failed) must not
+      // leave the hub attached to this tab.
+      await nextTransport.disconnect().catch(() => {});
       this.transport = null;
       this._setConnectionState({
         connected: false,
@@ -979,6 +985,7 @@ export class PybricksRunner {
     this.monitorRunning = false;
     this.monitorStarting = false;
     this.monitorRetryCount = 0;
+    this.portCorrectionState.clear();
     if (this.transport) {
       await this.transport.disconnect().catch(() => {});
     }
@@ -1011,6 +1018,7 @@ export class PybricksRunner {
     this.monitorRunning = false;
     this.monitorStarting = false;
     this.monitorRetryCount = 0;
+    this.portCorrectionState.clear();
     const wasRunning = this.running;
     this.transport = null;
     this._setConnectionState({
@@ -1085,11 +1093,11 @@ export class PybricksRunner {
     waiter.resolve();
   }
 
-  async _startMonitorRepl(command) {
+  async _startMonitorRepl(command, transport) {
     this.monitorOutputBuffer = "";
     const prompt = this._waitForMonitorOutput((output) => output.includes(">>>"));
     try {
-      await this.transport.sendCommand(command);
+      await transport.sendCommand(command);
       await prompt;
     } catch (error) {
       this._clearMonitorWaiters(error);
@@ -1105,6 +1113,16 @@ export class PybricksRunner {
       this.monitorRestartTimer = null;
       void this._startHubMonitor();
     }, delayMs);
+  }
+
+  _monitorAttemptIsActive(generation, transport) {
+    return (
+      generation === this.monitorGeneration &&
+      !this.disposed &&
+      this.transport === transport &&
+      this.connectionState.connected &&
+      !this.running
+    );
   }
 
   async _downloadAndStart(compiled, slot = 0) {
@@ -1143,6 +1161,7 @@ export class PybricksRunner {
     }
 
     const generation = ++this.monitorGeneration;
+    const attemptTransport = this.transport;
     this.monitorStarting = true;
     this.monitorRunning = false;
     this.monitorStdoutBuffer = "";
@@ -1151,12 +1170,12 @@ export class PybricksRunner {
     try {
       const source = createHubMonitorSource(this.connectionState.hubType);
       const bootstrap = createHubMonitorBootstrap(this.connectionState.hubType);
-      if (generation !== this.monitorGeneration || this.running || !this.transport) {
+      if (!this._monitorAttemptIsActive(generation, attemptTransport)) {
         return;
       }
-      await this.transport.sendCommand(createStopUserProgramCommand()).catch(() => {});
+      await attemptTransport.sendCommand(createStopUserProgramCommand()).catch(() => {});
       await new Promise((resolve) => globalThis.setTimeout(resolve, 180));
-      if (generation !== this.monitorGeneration || this.running || !this.transport) {
+      if (!this._monitorAttemptIsActive(generation, attemptTransport)) {
         return;
       }
 
@@ -1170,17 +1189,29 @@ export class PybricksRunner {
 
       let replStarted = false;
       for (const command of startCommands) {
+        if (!this._monitorAttemptIsActive(generation, attemptTransport)) {
+          return;
+        }
         try {
-          await this._startMonitorRepl(command);
+          await this._startMonitorRepl(command, attemptTransport);
+          if (!this._monitorAttemptIsActive(generation, attemptTransport)) {
+            return;
+          }
           replStarted = true;
           break;
         } catch {
-          await this.transport.sendCommand(createStopUserProgramCommand()).catch(() => {});
+          if (!this._monitorAttemptIsActive(generation, attemptTransport)) {
+            return;
+          }
+          await attemptTransport.sendCommand(createStopUserProgramCommand()).catch(() => {});
           await new Promise((resolve) => globalThis.setTimeout(resolve, 180));
         }
       }
       if (!replStarted) {
         throw new Error("Hub REPL did not start.");
+      }
+      if (!this._monitorAttemptIsActive(generation, attemptTransport)) {
+        return;
       }
 
       this.monitorRunning = true;
@@ -1327,10 +1358,15 @@ export class PybricksRunner {
         this.connectionState.hubType,
       );
       if (!payload) continue;
+      const correctedPorts = stabilizeHubPorts(
+        this.connectionState.ports,
+        payload.ports,
+        this.portCorrectionState,
+      );
       this._setConnectionState({
         batteryVoltage: payload.batteryVoltage,
         batteryPercent: estimateBatteryPercent(payload.batteryVoltage, this.connectionState.hubType),
-        ports: payload.ports,
+        ports: correctedPorts,
         motion: payload.motion,
         buttons: payload.buttons,
         telemetryAvailable: true,
@@ -1424,10 +1460,10 @@ export class PybricksRunner {
       throw new Error("Runner is disposed.");
     }
     if (!this.workerReady || !this.compileFn) {
-      throw new Error("PyBricks compiler is not ready.");
+      throw new Error("Pybricks compiler is not ready.");
     }
     if (!this.transport || !this.connectionState.connected) {
-      throw new Error("Connect a PyBricks hub before running.");
+      throw new Error("Connect a Pybricks hub before running.");
     }
     if (this.running) {
       throw new Error("A run is already in progress.");
@@ -1479,8 +1515,16 @@ export class PybricksRunner {
     if (!this.running || !this.transport) {
       throw new Error("No hub program is accepting input.");
     }
-    const payload = textEncoder.encode(String(data || ""));
-    await this.transport.sendCommand(createWriteStdinCommand(payload));
+    await this._writeStdinChunks(textEncoder.encode(String(data || "")), () => this.running);
+  }
+
+  // Each write must fit the hub's max write size, including the 1-byte command header.
+  async _writeStdinChunks(bytes, stillActive) {
+    const chunkSize = Math.max(1, (this.connectionState.maxWriteSize || 20) - 1);
+    for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+      if (!this.transport || !stillActive()) return;
+      await this.transport.sendCommand(createWriteStdinCommand(bytes.slice(offset, offset + chunkSize)));
+    }
   }
 
   // Hub actions (light, beep, shutdown) ride the live-readings monitor: it polls
@@ -1497,12 +1541,10 @@ export class PybricksRunner {
     if (!this.transport || !this.monitorRunning) {
       throw new Error("Live hub readings are not running.");
     }
-    const bytes = textEncoder.encode(`${String(command || "").trim()}\n`);
-    const chunkSize = Math.max(1, this.connectionState.maxWriteSize || 20);
-    for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
-      if (!this.transport || !this.monitorRunning) return;
-      await this.transport.sendCommand(createWriteStdinCommand(bytes.slice(offset, offset + chunkSize)));
-    }
+    await this._writeStdinChunks(
+      textEncoder.encode(`${String(command || "").trim()}\n`),
+      () => this.monitorRunning,
+    );
   }
 
   async stop() {

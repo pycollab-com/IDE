@@ -358,6 +358,29 @@ function normalizeUsbDevices(devices) {
     });
 }
 
+// Electron reports serial USB ids as strings: decimal ("1684"), or hex when prefixed ("0x0694").
+function parseSerialUsbId(value) {
+  if (typeof value !== "string" || value.trim() === "") {
+    return value ?? null;
+  }
+  const text = value.trim();
+  return /^0x[0-9a-f]+$/i.test(text) ? Number.parseInt(text.slice(2), 16) : Number(text);
+}
+
+function normalizeSerialPorts(ports) {
+  return (Array.isArray(ports) ? ports : [])
+    .filter((port) => port?.portId)
+    .map((port) => {
+      const vendorId = formatUsbHex(parseSerialUsbId(port.vendorId));
+      const productId = formatUsbHex(parseSerialUsbId(port.productId));
+      return {
+        id: String(port.portId),
+        name: port.displayName || port.portName || "Unnamed serial port",
+        detail: [vendorId, productId].filter(Boolean).join(" / ") || port.portName || String(port.portId),
+      };
+    });
+}
+
 function sameDeviceLists(left, right) {
   if (left.length !== right.length) {
     return false;
@@ -412,7 +435,7 @@ function finishPendingDeviceRequest(selectionId = null) {
   sendDevicePickerState(null);
 
   try {
-    if (request.kind === "bluetooth") {
+    if (request.kind === "bluetooth" || request.kind === "serial") {
       request.callback(selectionId || "");
     } else if (selectionId) {
       request.callback(selectionId);
@@ -490,12 +513,29 @@ function registerDevicePermissions() {
 
   const allowedPermissions = new Set(["bluetooth", "usb", "hid", "serial"]);
   const ses = session.defaultSession;
+  const isAppOrigin = (url) => {
+    try {
+      return serverPort !== null && new URL(url).origin === `http://127.0.0.1:${serverPort}`;
+    } catch {
+      return false;
+    }
+  };
+  // Hosted voice calls need the microphone; only the app's own pages get it, and never the camera.
+  const isMicrophoneRequest = (permission, url, mediaTypes) =>
+    permission === "media" && isAppOrigin(url) && mediaTypes.length > 0 && mediaTypes.every((type) => type === "audio");
 
-  ses.setPermissionCheckHandler((webContents, permission) => {
+  ses.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+    if (permission === "media") {
+      return isMicrophoneRequest(permission, requestingOrigin, details?.mediaType ? [details.mediaType] : []);
+    }
     return allowedPermissions.has(permission);
   });
 
-  ses.setPermissionRequestHandler((webContents, permission, callback) => {
+  ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    if (permission === "media") {
+      callback(isMicrophoneRequest(permission, details?.requestingUrl || "", details?.mediaTypes || []));
+      return;
+    }
     callback(allowedPermissions.has(permission));
   });
 
@@ -533,6 +573,35 @@ function registerDevicePermissions() {
       return;
     }
     const nextDevices = pendingDeviceRequest.devices.filter((entry) => entry.id !== String(device.deviceId));
+    updatePendingDeviceRequestDevices(pendingDeviceRequest, nextDevices);
+  });
+
+  // Wired SPIKE hubs connect over Web Serial.
+  // Each requestPort() fires this once (later changes arrive as port added/removed), so a new
+  // event is a new request: starting it cancels any open one, settling that promise with no port.
+  ses.on("select-serial-port", (event, portList, webContents, callback) => {
+    event.preventDefault();
+    const initialDevices = normalizeSerialPorts(portList);
+    beginPendingDeviceRequest({
+      kind: "serial",
+      callback,
+      initialDevices,
+    });
+  });
+
+  ses.on("serial-port-added", (event, port) => {
+    if (!pendingDeviceRequest || pendingDeviceRequest.kind !== "serial") {
+      return;
+    }
+    const nextDevices = [...pendingDeviceRequest.devices.filter((entry) => entry.id !== String(port.portId)), ...normalizeSerialPorts([port])];
+    updatePendingDeviceRequestDevices(pendingDeviceRequest, nextDevices);
+  });
+
+  ses.on("serial-port-removed", (event, port) => {
+    if (!pendingDeviceRequest || pendingDeviceRequest.kind !== "serial") {
+      return;
+    }
+    const nextDevices = pendingDeviceRequest.devices.filter((entry) => entry.id !== String(port.portId));
     updatePendingDeviceRequestDevices(pendingDeviceRequest, nextDevices);
   });
 }

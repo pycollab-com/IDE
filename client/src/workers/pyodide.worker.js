@@ -1,24 +1,17 @@
+// Stop and timeouts are driven by the main thread writing to the shared
+// interrupt buffer: this worker is busy inside Python while a run is active and
+// cannot service messages until it finishes.
 const CONTROL_READ = 0;
 const CONTROL_WRITE = 1;
 const CONTROL_CLOSED = 2;
-const MESSAGE_STDIN_POLL_MS = 8;
 
 let pyodide = null;
 let runtimeConfig = null;
 let interruptBuffer = null;
 let stdinControl = null;
 let stdinData = null;
-let stdinMode = "message";
-let stdinQueue = [];
-let stdinQueueOffset = 0;
-let stdinClosed = false;
-let currentRunId = null;
 let running = false;
-let stopRequested = false;
-let timeoutTriggered = false;
 let pyodideImportToPackage = new Map();
-
-const encoder = new TextEncoder();
 const FALLBACK_IMPORT_PACKAGE_ALIASES = new Map([
   ["pil", "pillow"],
   ["sklearn", "scikit-learn"],
@@ -30,15 +23,14 @@ function post(type, payload = {}) {
   self.postMessage({ type, ...payload });
 }
 
-function rawToChunk(value) {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    try {
-      return String.fromCodePoint(value);
-    } catch {
-      return String.fromCharCode(value);
-    }
-  }
-  return String(value ?? "");
+// Pyodide hands raw output over one UTF-8 byte at a time, so decode it as a
+// stream or multi-byte characters (é, emoji) come out garbled.
+function byteStream(type) {
+  const decoder = new TextDecoder();
+  return (byte) => {
+    const text = decoder.decode(new Uint8Array([byte]), { stream: true });
+    if (text) post(type, { data: text });
+  };
 }
 
 function safeStringify(value) {
@@ -266,32 +258,12 @@ function resetWorkspace() {
   ensureFsDir("/workspace");
 }
 
-function clearMessageStdinQueue() {
-  stdinQueue = [];
-  stdinQueueOffset = 0;
-  stdinClosed = false;
-}
-
-function appendMessageStdinChunk(data) {
-  if (typeof data !== "string" || !data.length) return;
-  stdinQueue.push(encoder.encode(data));
-}
-
 function closeStdin() {
-  if (stdinMode === "shared") {
-    if (!stdinControl) return;
-    Atomics.store(stdinControl, CONTROL_CLOSED, 1);
-    Atomics.notify(stdinControl, CONTROL_WRITE, 1);
-    return;
-  }
-  stdinClosed = true;
+  Atomics.store(stdinControl, CONTROL_CLOSED, 1);
+  Atomics.notify(stdinControl, CONTROL_WRITE, 1);
 }
 
 function readSharedStdinBytes(maxBytes) {
-  if (!stdinControl || !stdinData) {
-    return null;
-  }
-
   const size = stdinData.length;
   while (true) {
     const read = Atomics.load(stdinControl, CONTROL_READ);
@@ -316,49 +288,13 @@ function readSharedStdinBytes(maxBytes) {
   return new Uint8Array(out);
 }
 
-function readMessageStdinBytes(maxBytes) {
-  while (!stdinQueue.length && !stdinClosed && !stopRequested) {
-    const start = Date.now();
-    while (Date.now() - start < MESSAGE_STDIN_POLL_MS) {
-      // Busy wait to simulate blocking stdin in non-isolated mode.
-    }
-  }
-
-  if (!stdinQueue.length) {
-    return null;
-  }
-
-  const out = [];
-  while (stdinQueue.length && out.length < maxBytes) {
-    const chunk = stdinQueue[0];
-    out.push(chunk[stdinQueueOffset]);
-    stdinQueueOffset += 1;
-    if (stdinQueueOffset >= chunk.length) {
-      stdinQueue.shift();
-      stdinQueueOffset = 0;
-    }
-  }
-  return new Uint8Array(out);
-}
-
 function readStdin(buffer) {
-  const chunk =
-    stdinMode === "shared"
-      ? readSharedStdinBytes(buffer.length)
-      : readMessageStdinBytes(buffer.length);
-
+  const chunk = readSharedStdinBytes(buffer.length);
   if (chunk === null) {
     return 0;
   }
   buffer.set(chunk);
   return chunk.length;
-}
-
-function triggerInterrupt() {
-  if (interruptBuffer) {
-    Atomics.store(interruptBuffer, 0, 2);
-  }
-  closeStdin();
 }
 
 function buildLocalModuleNames(files) {
@@ -537,7 +473,7 @@ function selectEntryFile(files, entryFileId) {
   return files[0];
 }
 
-async function runProjectFiles(files, entryFileId, maxRunSeconds) {
+async function runProjectFiles(files, entryFileId) {
   if (!Array.isArray(files) || files.length === 0) {
     throw new Error("No files in project.");
   }
@@ -559,15 +495,6 @@ async function runProjectFiles(files, entryFileId, maxRunSeconds) {
   const entryPath = fsPathForProjectPath(entry.projectPath);
   const allowedPackages = new Set((runtimeConfig.allowed_packages || []).map((pkg) => String(pkg).toLowerCase()));
   await enforcePackagePolicy(materialized, allowedPackages);
-
-  timeoutTriggered = false;
-  let timer = null;
-  if (interruptBuffer && Number(maxRunSeconds) > 0) {
-    timer = setTimeout(() => {
-      timeoutTriggered = true;
-      triggerInterrupt();
-    }, Number(maxRunSeconds) * 1000);
-  }
 
   pyodide.globals.set("__pycollab_entry_path", entryPath);
   try {
@@ -606,9 +533,6 @@ _code
     `);
     return Number(returnCode);
   } finally {
-    if (timer) {
-      clearTimeout(timer);
-    }
     pyodide.globals.delete("__pycollab_entry_path");
   }
 }
@@ -617,24 +541,13 @@ async function loadRuntime(config, buffers) {
   runtimeConfig = {
     pyodide_base_url: String(config?.pyodide_base_url || "").trim(),
     allowed_packages: Array.isArray(config?.allowed_packages) ? config.allowed_packages : [],
-    max_run_seconds: Number(config?.max_run_seconds ?? 0),
   };
-  stdinMode = config?.stdin_mode === "shared" ? "shared" : "message";
-
-  if (stdinMode === "shared") {
-    if (!buffers?.interrupt || !buffers?.stdinControl || !buffers?.stdinData) {
-      throw new Error("Missing shared stdin buffers.");
-    }
-    interruptBuffer = new Int32Array(buffers.interrupt);
-    stdinControl = new Int32Array(buffers.stdinControl);
-    stdinData = new Uint8Array(buffers.stdinData);
-    Atomics.store(interruptBuffer, 0, 0);
-  } else {
-    interruptBuffer = null;
-    stdinControl = null;
-    stdinData = null;
-    clearMessageStdinQueue();
+  if (!buffers?.interrupt || !buffers?.stdinControl || !buffers?.stdinData) {
+    throw new Error("Missing shared runtime buffers.");
   }
+  interruptBuffer = new Int32Array(buffers.interrupt);
+  stdinControl = new Int32Array(buffers.stdinControl);
+  stdinData = new Uint8Array(buffers.stdinData);
 
   if (!runtimeConfig.pyodide_base_url) {
     throw new Error("Missing pyodide_base_url runtime config.");
@@ -651,20 +564,14 @@ async function loadRuntime(config, buffers) {
 
   pyodide = await self.loadPyodide({ indexURL: absoluteBase });
   await hydratePyodidePackageIndex(absoluteBase);
-  pyodide.setStdout({
-    raw: (value) => post("STDOUT", { data: rawToChunk(value) }),
-  });
-  pyodide.setStderr({
-    raw: (value) => post("STDERR", { data: rawToChunk(value) }),
-  });
+  pyodide.setStdout({ raw: byteStream("STDOUT") });
+  pyodide.setStderr({ raw: byteStream("STDERR") });
   pyodide.setStdin({
     read(buffer) {
       return readStdin(buffer);
     },
   });
-  if (interruptBuffer) {
-    pyodide.setInterruptBuffer(interruptBuffer);
-  }
+  pyodide.setInterruptBuffer(interruptBuffer);
   await patchMicropipInstall(new Set(runtimeConfig.allowed_packages.map((pkg) => String(pkg).toLowerCase())));
 }
 
@@ -679,19 +586,8 @@ async function handleRun(message) {
   }
 
   running = true;
-  stopRequested = false;
-  timeoutTriggered = false;
-  currentRunId = message.runId;
-
-  if (interruptBuffer) {
-    Atomics.store(interruptBuffer, 0, 0);
-  }
-  if (stdinMode === "shared") {
-    Atomics.store(stdinControl, CONTROL_CLOSED, 0);
-  } else {
-    clearMessageStdinQueue();
-  }
-
+  Atomics.store(interruptBuffer, 0, 0);
+  Atomics.store(stdinControl, CONTROL_CLOSED, 0);
   post("STATUS", { state: "running" });
 
   let returnCode = 1;
@@ -699,21 +595,9 @@ async function handleRun(message) {
     returnCode = await runProjectFiles(
       Array.isArray(message.files) ? message.files : [],
       message.entryFileId == null ? null : Number(message.entryFileId),
-      runtimeConfig.max_run_seconds,
     );
-    if (timeoutTriggered) {
-      post("STDERR", {
-        data: `[compiler] Execution timed out after ${runtimeConfig.max_run_seconds} seconds.\n`,
-      });
-      returnCode = -1;
-    }
   } catch (err) {
-    if (timeoutTriggered) {
-      post("STDERR", {
-        data: `[compiler] Execution timed out after ${runtimeConfig.max_run_seconds} seconds.\n`,
-      });
-      returnCode = -1;
-    } else if (isKeyboardInterrupt(err)) {
+    if (isKeyboardInterrupt(err)) {
       returnCode = 130;
     } else {
       post("STDERR", { data: `[compiler] ${normalizeError(err)}\n` });
@@ -721,7 +605,6 @@ async function handleRun(message) {
     }
   } finally {
     running = false;
-    currentRunId = null;
     closeStdin();
     post("RUN_RESULT", { runId: message.runId, returnCode });
     post("STATUS", { state: "stopped" });
@@ -738,33 +621,11 @@ self.onmessage = async (event) => {
     }
     if (message.type === "RUN") {
       await handleRun(message);
-      return;
-    }
-    if (message.type === "STDIN") {
-      if (!running || stdinMode !== "message") return;
-      if (message.runId && currentRunId && message.runId !== currentRunId) return;
-      appendMessageStdinChunk(String(message.data || ""));
-      return;
-    }
-    if (message.type === "STOP") {
-      if (!running) {
-        return;
-      }
-      stopRequested = true;
-      triggerInterrupt();
-      return;
-    }
-    if (message.type === "DISPOSE") {
-      stopRequested = true;
-      triggerInterrupt();
-      close();
-      return;
     }
   } catch (err) {
     post("RUNTIME_ERROR", { message: normalizeError(err) });
     if (running) {
       running = false;
-      currentRunId = null;
       closeStdin();
       post("STATUS", { state: "stopped" });
     }

@@ -1,0 +1,236 @@
+/* PyCollab for Mac (/app). Layout and type come from Landing.css. */
+
+/* Wide: the logo, subtext and buttons sit in the right column, the logo level
+   with the headline's top and the buttons level with its bottom. */
+.mac-hero {
+  grid-template-areas:
+    "title logo"
+    "title ."
+    "title sub"
+    "title get";
+  grid-template-rows: auto 1fr auto auto;
+  align-items: start;
+  row-gap: 0;
+}
+
+/* Capped at its 1440px size so "Keep coding." never wraps to a third line. */
+.mac-hero h1 {
+  grid-area: title;
+  align-self: center;
+  font-size: clamp(3.4rem, 10vw, 9rem);
+}
+
+.mac-icon {
+  grid-area: logo;
+  width: 56px;
+  height: 56px;
+  border-radius: 22.5%;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+}
+
+.mac-sub {
+  grid-area: sub;
+  margin: 0 0 16px;
+  font-size: 1.15rem;
+  line-height: 1.6;
+  color: var(--lp-soft);
+}
+
+.mac-get {
+  grid-area: get;
+  display: grid;
+  gap: 16px;
+}
+
+/* Narrower: the logo beside the headline and subtext, as tall as the two
+   together, with the buttons in a row underneath. The size adds up the
+   headline (two lines of 10vw at line-height 0.86), its margin and one line
+   of subtext, which stays one line down to 861px. */
+@media (max-width: 1340px) {
+  .mac-hero {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "title logo"
+      "sub logo"
+      "get get";
+    grid-template-rows: auto auto auto;
+    gap: 0 clamp(16px, 3vw, 48px);
+  }
+
+  .mac-hero h1 {
+    margin-bottom: clamp(20px, 3vw, 32px);
+  }
+
+  .mac-sub {
+    margin-bottom: clamp(24px, 3.5vw, 36px);
+  }
+
+  .mac-icon {
+    width: calc(17.2vw + clamp(20px, 3vw, 32px) + 1.15rem * 1.6);
+    height: auto;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
+  }
+}
+
+/* Too narrow for the subtext beside the logo: the logo sits beside the
+   headline only, as tall as it. */
+@media (max-width: 860px) {
+  .mac-hero {
+    grid-template-areas:
+      "title logo"
+      "sub sub"
+      "get get";
+  }
+
+  .mac-icon {
+    width: 17.2vw;
+  }
+}
+
+/* Phones: the headline shrinks a little so it keeps two lines beside the logo. */
+@media (max-width: 600px) {
+  .mac-hero h1 {
+    font-size: clamp(2.4rem, 10.5vw, 3.4rem);
+  }
+
+  .mac-icon {
+    align-self: center;
+    width: 72px;
+  }
+}
+
+.mac-jump {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mac-jump:hover {
+  color: var(--lp-ink);
+}
+
+.mac-download {
+  align-items: center;
+  gap: 10px;
+}
+
+.mac-phone {
+  display: none;
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--accent);
+}
+
+@media (max-width: 760px) {
+  .mac-phone {
+    display: block;
+  }
+}
+
+.mac-install {
+  align-items: start;
+}
+
+.mac-steps {
+  display: grid;
+  gap: 24px;
+  line-height: 1.6;
+}
+
+.mac-steps ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+  display: grid;
+  gap: 20px;
+}
+
+.mac-steps li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-items: start;
+  gap: 14px;
+  font-size: 1.05rem;
+}
+
+.mac-steps li > div {
+  padding-top: 3px;
+}
+
+.mac-steps li::before {
+  content: counter(step);
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: #121113;
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+
+.mac-command {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px 12px 12px 16px;
+  border: 1px solid var(--lp-line);
+  border-radius: 12px;
+  background: #0b0b0c;
+}
+
+.mac-command code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.86rem;
+  color: var(--lp-ink);
+}
+
+.mac-command button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border: 1px solid var(--lp-line);
+  border-radius: 8px;
+  background: rgba(247, 247, 242, 0.06);
+  color: var(--lp-ink);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mac-command button:hover {
+  background: rgba(247, 247, 242, 0.12);
+}
+
+.mac-alt,
+.mac-why p {
+  margin: 0;
+  color: var(--lp-soft);
+}
+
+.mac-why {
+  display: grid;
+  gap: 8px;
+  padding: 20px 22px;
+  border-radius: 16px;
+  background: #1b1d18;
+}
+
+.mac-why a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
