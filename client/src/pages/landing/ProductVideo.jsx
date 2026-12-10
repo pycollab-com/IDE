@@ -1,21 +1,12 @@
 import { useEffect, useRef } from "react";
+import { playWhileVisible } from "./behaviour";
 import "./ProductVideo.css";
 
-// A muted, looping recording of PyCollab that plays only while on screen, and
-// not at all for people who prefer reduced motion.
+// A muted, looping recording of PyCollab that plays only while on screen.
 export default function ProductVideo({ video }) {
   const videoRef = useRef(null);
 
-  useEffect(() => {
-    const element = videoRef.current;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return undefined;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) element.play().catch(() => {});
-      else element.pause();
-    }, { threshold: 0.3 });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
+  useEffect(() => playWhileVisible(videoRef.current), []);
 
   return (
     <figure className="pv" style={{ aspectRatio: `${video.width} / ${video.height}` }}>

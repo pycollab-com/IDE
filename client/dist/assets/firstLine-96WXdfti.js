@@ -1,0 +1,1 @@
+var e=e=>(e||``).split(/\r?\n/).find(e=>e.trim())?.trim()||``;export{e as t};

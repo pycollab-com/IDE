@@ -1,0 +1,1 @@
+import{a as e}from"./rolldown-runtime-BWaJ3C7D.js";import{n as t}from"./jsx-runtime-CkcEAIm1.js";var n=e(t(),1);function r(e){(0,n.useEffect)(()=>{document.title=e?`${e} · PyCollab`:`PyCollab`},[e])}export{r as t};

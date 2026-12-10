@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import api, { localApi } from "../api";
 import { FiUser, FiArrowRight, FiShield } from "react-icons/fi";
 import { startAuthentication } from "@simplewebauthn/browser";
-import { GoogleLogin } from "@react-oauth/google";
+import GoogleLogin from "../components/GoogleLogin";
 import { GOOGLE_CLIENT_ID, IS_DESKTOP_APP } from "../googleConfig";
 import { setGoogleSignupPayload, startGoogleAuth } from "../utils/googleAuth";
 import { startDesktopHostedAuth } from "../utils/desktopHostedAuth";

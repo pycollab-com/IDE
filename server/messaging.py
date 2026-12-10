@@ -4,9 +4,10 @@ import logging
 from typing import Any, Dict, List, Optional
 
 import anyio
-from sqlalchemy import or_, and_
+from sqlalchemy import and_, func, or_
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from . import analytics, database, models, schemas
 from .access import (
@@ -26,6 +27,7 @@ from .users import (
     _query_visible_user,
     _require_visible_user,
     _serialize_user,
+    _user_out,
 )
 
 logger = logging.getLogger("pycollab.runtime")
@@ -114,35 +116,30 @@ def _message_user_room_for_id(db: Session, user_id: int) -> Optional[str]:
 
 
 def _message_socket_session(sid: str) -> Optional[Dict[str, Any]]:
+    """The socket's session, checked against the database on connect; bans,
+    deletions and demotions remove it (`_revoke_user_socket_sessions`)."""
     raw_session = message_sid_info.get(sid)
     if not isinstance(raw_session, dict):
         message_sid_info.pop(sid, None)
         return None
-
     user_id = raw_session.get("user_id")
     account_incarnation = raw_session.get("account_incarnation")
     if not isinstance(user_id, int) or not isinstance(account_incarnation, str):
         message_sid_info.pop(sid, None)
         return None
+    return raw_session
 
+
+def _write_presence_row(user_id: int, status: str, at: dt.datetime) -> None:
     db = database.SessionLocal()
     try:
-        current = (
-            db.query(models.User.id)
-            .filter(
-                models.User.id == user_id,
-                models.User.account_incarnation == account_incarnation,
-                models.User.is_banned == False,
-            )
-            .first()
-        )
+        _set_presence_row(db, user_id, status, at)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
-    if current is None:
-        message_sid_info.pop(sid, None)
-        message_presence.disconnect(user_id, sid, utcnow())
-        return None
-    return raw_session
 
 
 def _emit_message_event(event: str, data: dict, room: Optional[str] = None):
@@ -181,71 +178,60 @@ def _set_presence_row(db: Session, user_id: int, status: str, last_seen_at: dt.d
         db.add(models.Presence(user_id=user_id, status=status, last_seen_at=last_seen_at))
 
 
-async def _broadcast_presence_update(user_id: int):
+def _presence_update_rooms(user_id: int) -> Optional[tuple[Dict[str, Any], List[str]]]:
+    """The update and the rooms of everyone who should see it: the user and
+    their unblocked conversation partners."""
     db = database.SessionLocal()
     try:
-        presence_row = db.query(models.Presence).filter(models.Presence.user_id == user_id).first()
+        presence_row = db.get(models.Presence, user_id)
         if not presence_row:
-            return
-        conversations = (
-            db.query(models.Conversation)
-            .filter(
+            return None
+        partner_ids = {
+            user_b_id if user_a_id == user_id else user_a_id
+            for user_a_id, user_b_id in db.query(
+                models.Conversation.user_a_id,
+                models.Conversation.user_b_id,
+            ).filter(
                 or_(
                     models.Conversation.user_a_id == user_id,
                     models.Conversation.user_b_id == user_id,
                 )
             )
-            .all()
-        )
-        partner_ids = {
-            convo.user_b_id if convo.user_a_id == user_id else convo.user_a_id
-            for convo in conversations
         }
         if partner_ids:
-            blocked_pairs = (
-                db.query(models.Block)
-                .filter(
+            partner_ids -= {
+                blocked_id if blocker_id == user_id else blocker_id
+                for blocker_id, blocked_id in db.query(models.Block.blocker_id, models.Block.blocked_id).filter(
                     or_(
-                        and_(
-                            models.Block.blocker_id == user_id,
-                            models.Block.blocked_id.in_(partner_ids),
-                        ),
-                        and_(
-                            models.Block.blocked_id == user_id,
-                            models.Block.blocker_id.in_(partner_ids),
-                        ),
+                        and_(models.Block.blocker_id == user_id, models.Block.blocked_id.in_(partner_ids)),
+                        and_(models.Block.blocked_id == user_id, models.Block.blocker_id.in_(partner_ids)),
                     )
                 )
-                .all()
-            )
-            blocked_ids = {
-                pair.blocked_id if pair.blocker_id == user_id else pair.blocker_id
-                for pair in blocked_pairs
             }
-            partner_ids.difference_update(blocked_ids)
-        room_user_ids = {*partner_ids, user_id}
-        room_incarnations = dict(
-            db.query(models.User.id, models.User.account_incarnation)
-            .filter(models.User.id.in_(room_user_ids))
-            .all()
-        )
+        rooms = [
+            _message_user_room(room_user_id, account_incarnation)
+            for room_user_id, account_incarnation in db.query(models.User.id, models.User.account_incarnation).filter(
+                models.User.id.in_({*partner_ids, user_id})
+            )
+            if account_incarnation
+        ]
         payload = {
             "user_id": user_id,
             "status": presence_row.status,
             "last_seen_at": presence_row.last_seen_at.isoformat(),
         }
+        return payload, rooms
     finally:
         db.close()
-    for room_user_id in room_user_ids:
-        account_incarnation = room_incarnations.get(room_user_id)
-        if not account_incarnation:
-            continue
-        await sio.emit(
-            "presence:update",
-            payload,
-            room=_message_user_room(room_user_id, account_incarnation),
-            namespace=MESSAGING_NAMESPACE,
-        )
+
+
+async def _broadcast_presence_update(user_id: int):
+    update = await asyncio.to_thread(_presence_update_rooms, user_id)
+    if update is None:
+        return
+    payload, rooms = update
+    for room in rooms:
+        await sio.emit("presence:update", payload, room=room, namespace=MESSAGING_NAMESPACE)
 
 
 async def _discard_message_socket_acceptance(
@@ -514,34 +500,17 @@ async def disconnect_messages(sid):
 @sio.on("presence:heartbeat", namespace=MESSAGING_NAMESPACE)
 @_socket_rate_limited
 async def presence_heartbeat(sid, data=None):
-    message_session = message_sid_info.get(sid)
-    user_id = message_session.get("user_id") if isinstance(message_session, dict) else None
-    if not isinstance(user_id, int):
+    message_session = _message_socket_session(sid)
+    if message_session is None:
         return
+    user_id = message_session["user_id"]
     now = utcnow()
-    status_changed = False
-    db = database.SessionLocal()
-    try:
-        if (
-            message_sid_info.get(sid) is not message_session
-            or not _fence_socket_session_lifecycle(db, message_session)
-            or _socket_session_active_user(db, message_session) is None
-        ):
-            if message_sid_info.get(sid) is message_session:
-                message_sid_info.pop(sid, None)
-                message_presence.disconnect(user_id, sid, now)
-            return
-        status_changed = message_presence.heartbeat(user_id, now)
-        _set_presence_row(db, user_id, "online", now)
-        db.commit()
-        if message_session.get("analytics"):
-            analytics.note_activity(user_id, message_session["analytics"], now)
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
-    if status_changed:
+    if message_session.get("analytics"):
+        analytics.note_activity(user_id, message_session["analytics"], now)
+    # The stored row only matters when the status changes: while someone is
+    # online their last-seen time isn't shown, and going offline writes it.
+    if message_presence.heartbeat(user_id, now):
+        await asyncio.to_thread(_write_presence_row, user_id, "online", now)
         await _broadcast_presence_update(user_id)
 
 
@@ -682,78 +651,28 @@ def _get_other_user(db: Session, conversation: models.Conversation, user_id: int
     return db.query(models.User).filter(models.User.id == other_id).first()
 
 
-def _build_conversation_summary(db: Session, conversation: models.Conversation, user_id: int) -> schemas.ConversationSummary:
-    other = _get_other_user(db, conversation, user_id)
-    block_state = _block_state(db, user_id, other.id)
-    unread_count = (
-        db.query(models.Message)
-        .filter(
-            models.Message.conversation_id == conversation.id,
-            models.Message.sender_id != user_id,
-            models.Message.read_at.is_(None),
-        )
-        .count()
-    )
-    if block_state != "none":
-        unread_count = 0
-    presence_row = db.query(models.Presence).filter(models.Presence.user_id == other.id).first()
-    return schemas.ConversationSummary(
-        conversation=schemas.ConversationOut.model_validate(conversation),
-        other_user=_serialize_user(db, user_id, other),
-        unread_count=unread_count,
-        online_status=presence_row.status if presence_row else None,
-        last_seen_at=presence_row.last_seen_at if presence_row else None,
-        is_request_sent=conversation.status == "pending" and conversation.requester_id == user_id,
-        block_state=block_state,
-    )
-
-
-def _build_request_summary(db: Session, conversation: models.Conversation, user_id: int) -> schemas.RequestSummary:
-    other = _get_other_user(db, conversation, user_id)
-    return schemas.RequestSummary(
-        conversation=schemas.ConversationOut.model_validate(conversation),
-        other_user=_serialize_user(db, user_id, other),
-        preview_message=conversation.last_message_preview,
-        last_message_at=conversation.last_message_at,
-    )
-
-
 def _build_conversation_detail(
     db: Session,
     conversation: models.Conversation,
     user_id: int,
     messages: List[models.Message],
+    *,
+    other: Optional[models.User] = None,
+    block_state: Optional[str] = None,
 ) -> schemas.ConversationDetail:
-    other = _get_other_user(db, conversation, user_id)
-    unread_count = (
-        db.query(models.Message)
-        .filter(
-            models.Message.conversation_id == conversation.id,
-            models.Message.sender_id != user_id,
-            models.Message.read_at.is_(None),
-        )
-        .count()
-    )
-    if conversation.status == "accepted":
-        can_send = True
-    else:
-        sent_count = (
-            db.query(models.Message)
-            .filter(models.Message.conversation_id == conversation.id)
-            .count()
-        )
-        can_send = conversation.requester_id == user_id and sent_count == 0
-    block_state = _block_state(db, user_id, other.id)
-    if block_state != "none":
-        unread_count = 0
-        can_send = False
+    """`messages` is the whole conversation; the counts come from it."""
+    other = other or _get_other_user(db, conversation, user_id)
+    block_state = block_state or _block_state(db, user_id, other.id)
+    blocked = block_state != "none"
+    unread_count = sum(1 for m in messages if m.sender_id != user_id and m.read_at is None)
+    can_send = conversation.status == "accepted" or (conversation.requester_id == user_id and not messages)
     return schemas.ConversationDetail(
         conversation=schemas.ConversationOut.model_validate(conversation),
         other_user=_serialize_user(db, user_id, other),
         messages=[schemas.MessageOut.model_validate(m) for m in messages],
-        unread_count=unread_count,
+        unread_count=0 if blocked else unread_count,
         block_state=block_state,
-        can_send=can_send,
+        can_send=can_send and not blocked,
     )
 
 
@@ -782,62 +701,145 @@ def _create_message(
     return message
 
 
+class _ConversationPartners:
+    """What conversation lists need about each partner, loaded in two queries."""
+
+    def __init__(self, db: Session, conversations: List[models.Conversation], user_id: int):
+        self.user_id = user_id
+        partner_ids = {_get_other_user_id(convo, user_id) for convo in conversations}
+        self.visible = (
+            {
+                user.id: user
+                for user in db.query(models.User).filter(
+                    models.User.id.in_(partner_ids),
+                    models.User.is_banned == False,
+                )
+            }
+            if partner_ids
+            else {}
+        )
+        blocks = (
+            db.query(models.Block.blocker_id, models.Block.blocked_id)
+            .filter(
+                or_(
+                    and_(models.Block.blocker_id == user_id, models.Block.blocked_id.in_(partner_ids)),
+                    and_(models.Block.blocked_id == user_id, models.Block.blocker_id.in_(partner_ids)),
+                )
+            )
+            .all()
+            if partner_ids
+            else []
+        )
+        self.blocked_by_me = {blocked for blocker, blocked in blocks if blocker == user_id}
+        self.blocked_by_them = {blocker for blocker, blocked in blocks if blocked == user_id}
+
+    def of(self, convo: models.Conversation) -> Optional[models.User]:
+        return self.visible.get(_get_other_user_id(convo, self.user_id))
+
+    def block_state(self, partner_id: int) -> str:
+        if partner_id in self.blocked_by_me:
+            return "blocked_by_me"
+        if partner_id in self.blocked_by_them:
+            return "blocked_by_them"
+        return "none"
+
+    def user_out(self, partner: models.User) -> schemas.UserOut:
+        return _user_out(partner, hide_picture=partner.id in self.blocked_by_them)
+
+
+def _newest_first(conversations: List[models.Conversation]) -> List[models.Conversation]:
+    return sorted(conversations, key=lambda c: c.last_message_at or c.created_at, reverse=True)
+
+
 @router.get("/messages/inbox", response_model=List[schemas.ConversationSummary])
 def get_inbox(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    user_id = current_user.id
     conversations = (
         db.query(models.Conversation)
         .filter(
             or_(
-                models.Conversation.user_a_id == current_user.id,
-                models.Conversation.user_b_id == current_user.id,
+                models.Conversation.user_a_id == user_id,
+                models.Conversation.user_b_id == user_id,
             )
         )
         .all()
     )
-    filtered = []
-    for convo in conversations:
-        if convo.status == "pending" and convo.requester_id != current_user.id:
-            continue
-        other_id = _get_other_user_id(convo, current_user.id)
-        other = _query_visible_user(db, other_id)
-        if not other:
-            continue
-        if _block_state(db, current_user.id, other_id) == "blocked_by_them":
-            continue
-        filtered.append(convo)
-    filtered.sort(
-        key=lambda c: c.last_message_at or c.created_at,
-        reverse=True,
+    partners = _ConversationPartners(db, conversations, user_id)
+    listed = _newest_first(
+        [
+            convo
+            for convo in conversations
+            if not (convo.status == "pending" and convo.requester_id != user_id)
+            and partners.of(convo) is not None
+            and partners.block_state(partners.of(convo).id) != "blocked_by_them"
+        ]
     )
-    return [_build_conversation_summary(db, convo, current_user.id) for convo in filtered]
+    if not listed:
+        return []
+
+    conversation_ids = [convo.id for convo in listed]
+    unread_counts = dict(
+        db.query(models.Message.conversation_id, func.count(models.Message.id))
+        .filter(
+            models.Message.conversation_id.in_(conversation_ids),
+            models.Message.sender_id != user_id,
+            models.Message.read_at.is_(None),
+        )
+        .group_by(models.Message.conversation_id)
+        .all()
+    )
+    presence_rows = {
+        row.user_id: row
+        for row in db.query(models.Presence).filter(
+            models.Presence.user_id.in_([partners.of(convo).id for convo in listed])
+        )
+    }
+
+    summaries = []
+    for convo in listed:
+        partner = partners.of(convo)
+        block_state = partners.block_state(partner.id)
+        presence_row = presence_rows.get(partner.id)
+        summaries.append(
+            schemas.ConversationSummary(
+                conversation=schemas.ConversationOut.model_validate(convo),
+                other_user=partners.user_out(partner),
+                unread_count=unread_counts.get(convo.id, 0) if block_state == "none" else 0,
+                online_status=presence_row.status if presence_row else None,
+                last_seen_at=presence_row.last_seen_at if presence_row else None,
+                is_request_sent=convo.status == "pending" and convo.requester_id == user_id,
+                block_state=block_state,
+            )
+        )
+    return summaries
 
 
 @router.get("/messages/requests", response_model=List[schemas.RequestSummary])
 def get_requests(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    user_id = current_user.id
     conversations = (
         db.query(models.Conversation)
         .filter(
             models.Conversation.status == "pending",
+            models.Conversation.requester_id != user_id,
             or_(
-                models.Conversation.user_a_id == current_user.id,
-                models.Conversation.user_b_id == current_user.id,
+                models.Conversation.user_a_id == user_id,
+                models.Conversation.user_b_id == user_id,
             ),
         )
         .all()
     )
-    filtered = []
-    for convo in conversations:
-        if convo.requester_id == current_user.id:
-            continue
-        other_id = _get_other_user_id(convo, current_user.id)
-        other = _query_visible_user(db, other_id)
-        if not other:
-            continue
-        if _is_blocked(db, current_user.id, other_id):
-            continue
-        filtered.append(convo)
-    filtered.sort(key=lambda c: c.last_message_at or c.created_at, reverse=True)
-    return [_build_request_summary(db, convo, current_user.id) for convo in filtered]
+    partners = _ConversationPartners(db, conversations, user_id)
+    return [
+        schemas.RequestSummary(
+            conversation=schemas.ConversationOut.model_validate(convo),
+            other_user=partners.user_out(partners.of(convo)),
+            preview_message=convo.last_message_preview,
+            last_message_at=convo.last_message_at,
+        )
+        for convo in _newest_first(conversations)
+        if partners.of(convo) is not None and partners.block_state(partners.of(convo).id) == "none"
+    ]
 
 
 @router.get("/messages/conversation/{conversation_id}", response_model=schemas.ConversationDetail)
@@ -855,16 +857,16 @@ def get_conversation(
         raise HTTPException(status_code=404, detail="Conversation not found")
     if current_user.id not in (conversation.user_a_id, conversation.user_b_id):
         raise HTTPException(status_code=403, detail="Not a participant")
-    other_id = _get_other_user_id(conversation, current_user.id)
-    if not _query_visible_user(db, other_id):
+    other = _query_visible_user(db, _get_other_user_id(conversation, current_user.id))
+    if not other:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    block_state = _block_state(db, current_user.id, other_id)
+    block_state = _block_state(db, current_user.id, other.id)
     if block_state == "blocked_by_them":
         raise HTTPException(status_code=403, detail="Messaging disabled")
     if block_state == "blocked_by_me":
         return schemas.ConversationDetail(
             conversation=schemas.ConversationOut.model_validate(conversation),
-            other_user=_serialize_user(db, current_user.id, _get_other_user(db, conversation, current_user.id)),
+            other_user=_serialize_user(db, current_user.id, other),
             messages=[],
             unread_count=0,
             block_state=block_state,
@@ -877,18 +879,21 @@ def get_conversation(
         .order_by(models.Message.created_at.asc())
         .all()
     )
-    unread = [
-        m
-        for m in messages
-        if m.sender_id != current_user.id and m.read_at is None
-    ]
+    unread = [m for m in messages if m.sender_id != current_user.id and m.read_at is None]
     if unread:
         now = utcnow()
+        db.query(models.Message).filter(models.Message.id.in_([m.id for m in unread])).update(
+            {models.Message.read_at: now},
+            synchronize_session=False,
+        )
         for message in unread:
-            message.read_at = now
-        db.commit()
-
-    return _build_conversation_detail(db, conversation, current_user.id, messages)
+            set_committed_value(message, "read_at", now)
+    # Built before the commit, which would expire every message and reload each one.
+    detail = _build_conversation_detail(
+        db, conversation, current_user.id, messages, other=other, block_state=block_state
+    )
+    db.commit()
+    return detail
 
 
 @router.post("/messages/conversation/start", response_model=schemas.ConversationDetail)

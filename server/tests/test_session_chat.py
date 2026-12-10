@@ -7,15 +7,6 @@ os.environ["DATABASE_URL"] = "sqlite://"
 
 import server.project_sockets as project_sockets_module  # noqa: E402
 import server.realtime as realtime_module  # noqa: E402
-import server.access as access_module  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def allow_project_access(monkeypatch):
-    # These tests exercise the handlers' own logic with fictional users and
-    # projects; database authorization is covered by the access/lifecycle tests.
-    monkeypatch.setattr(access_module, "_user_can_edit_project", lambda *_args: True)
-    monkeypatch.setattr(access_module, "_user_can_access_project", lambda *_args: True)
 
 
 @pytest.fixture(autouse=True)

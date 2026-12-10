@@ -1,9 +1,5 @@
-import { useEffect } from "react";
-import PyodideRunner from "../../runtime/pyodideRunner";
-import PybricksRunner from "../../runtime/pybricksRunner";
-import SpikeHubRunner from "../../runtime/spikeHubRunner";
+import { useEffect, useRef, useState } from "react";
 import { isSpikeHostBridgeSource } from "../../runtime/spikeHostBridge";
-import { generateSpikeCodeFromWorkspaceJson } from "../../spike-blocks/spikeToolbox";
 import { track } from "../../analytics";
 import { normalizeTerminalText } from "../runOutput";
 import { useSocketEvents } from "./useSocketEvents";
@@ -60,7 +56,6 @@ export function useCodeRunner({
 }) {
   const {
     runnerRef,
-    runtimeReady,
     setRuntimeReady,
     runtimeEverReadyRef,
     running,
@@ -81,6 +76,15 @@ export function useCodeRunner({
   } = session;
   const { isRemoteHubGuestMode, remoteHubHost, relayRemoteHubRunStarted, relayRemoteHubRuntimeEvent } = remoteHub;
   const { spikeHostBridgeRef, pybricksHubState, spikeHubState } = robotics;
+  // The Python runtime is a whole Pyodide in a worker: boot it on the first
+  // sign the user means to run (editor focus, Run hover, Run), not on open.
+  const startsOnDemand = !isPybricksProject && !isSpikeProject;
+  const [runtimeStarting, setRuntimeStarting] = useState(false);
+  // Resolves to the project's runner once its module has loaded.
+  const runnerLoadRef = useRef(null);
+  const runtimeBootRef = useRef(null);
+  const runWaitingForRuntimeRef = useRef(false);
+  const [runQueued, setRunQueued] = useState(false);
   const runtimeName = isPybricksProject ? "pybricks" : isSpikeProject ? "spike" : "pyodide";
   const isHubProject = isPybricksProject || isSpikeProject;
 
@@ -173,34 +177,54 @@ export function useCodeRunner({
       },
     };
 
-    const runner = isPybricksProject
-      ? new PybricksRunner({
-          ...sharedRunnerCallbacks,
-          onConnectionChange: (state) => {
-            if (!active) return;
-            robotics.handlePybricksConnectionChange(state);
-          },
-        })
+    // Each project type loads only its own runner.
+    const createRunner = isPybricksProject
+      ? import("../../runtime/pybricksRunner").then(
+          ({ default: PybricksRunner }) =>
+            new PybricksRunner({
+              ...sharedRunnerCallbacks,
+              onConnectionChange: (state) => {
+                if (!active) return;
+                robotics.handlePybricksConnectionChange(state);
+              },
+            })
+        )
       : isSpikeProject
-        ? new SpikeHubRunner({
-            ...sharedRunnerCallbacks,
-            onConnectionChange: (state) => {
-              if (!active) return;
-              robotics.handleSpikeConnectionChange(state);
-            },
-          })
-        : new PyodideRunner(sharedRunnerCallbacks);
+        ? import("../../runtime/spikeHubRunner").then(
+            ({ default: SpikeHubRunner }) =>
+              new SpikeHubRunner({
+                ...sharedRunnerCallbacks,
+                onConnectionChange: (state) => {
+                  if (!active) return;
+                  robotics.handleSpikeConnectionChange(state);
+                },
+              })
+          )
+        : import("../../runtime/pyodideRunner").then(
+            ({ default: PyodideRunner }) => new PyodideRunner(sharedRunnerCallbacks)
+          );
 
-    runnerRef.current = runner;
-    runner.init().catch(() => {
-      // Error is handled via onError callback.
+    let runner = null;
+    runnerLoadRef.current = createRunner.then((created) => {
+      if (!active) {
+        created.dispose();
+        return null;
+      }
+      runner = created;
+      runnerRef.current = created;
+      if (!startsOnDemand) {
+        created.init().catch(() => {
+          // Error is handled via onError callback.
+        });
+      }
+      return created;
     });
 
     return () => {
       active = false;
       spikeHostBridgeRef.current.endRun();
-      runner.dispose();
-      if (runnerRef.current === runner) {
+      runner?.dispose();
+      if (runner && runnerRef.current === runner) {
         runnerRef.current = null;
       }
       setRuntimeReady(false);
@@ -290,7 +314,9 @@ export function useCodeRunner({
       entryFileName = currentBlockDocument.generated_entry_module || "main.py";
       entryFileContent = isSpikeProject
         ? spikeGeneratedCodeProviderRef.current?.() ||
-          generateSpikeCodeFromWorkspaceJson(currentBlockDocument.workspace_json)
+          (await import("../../spike-blocks/spikeToolbox")).generateSpikeCodeFromWorkspaceJson(
+            currentBlockDocument.workspace_json
+          )
         : generatedBlockCodeRef.current || generatedBlockCode || "";
       runtimeFiles = files.filter((file) => file.name !== entryFileName);
       fileName = `${currentBlockDocument.name} / ${entryFileName}`;
@@ -310,6 +336,25 @@ export function useCodeRunner({
       files: runtimeFiles,
       fileName,
     };
+  };
+
+  const prepareRuntime = () => {
+    if (!startsOnDemand || runtimeEverReadyRef.current) return Promise.resolve();
+    if (!runtimeBootRef.current) {
+      setRuntimeStarting(true);
+      runtimeBootRef.current = (async () => {
+        try {
+          const runner = runnerRef.current ?? (await runnerLoadRef.current);
+          await runner?.init();
+        } catch {
+          // Reported through onError.
+        } finally {
+          runtimeBootRef.current = null;
+          setRuntimeStarting(false);
+        }
+      })();
+    }
+    return runtimeBootRef.current;
   };
 
   const runCode = async () => {
@@ -340,8 +385,20 @@ export function useCodeRunner({
       return;
     }
 
+    if (!runtimeEverReadyRef.current) {
+      // A click while the runtime boots runs once it's up; further clicks wait with it.
+      if (runWaitingForRuntimeRef.current) return;
+      runWaitingForRuntimeRef.current = true;
+      setRunQueued(true);
+      try {
+        await prepareRuntime();
+      } finally {
+        runWaitingForRuntimeRef.current = false;
+        setRunQueued(false);
+      }
+    }
     const runner = runnerRef.current;
-    if (!runner || !runtimeReady) {
+    if (!runner || !runtimeEverReadyRef.current) {
       appendCompilerOutput(
         isPybricksProject
           ? "\n[compiler] Pybricks compiler is not ready.\n"
@@ -439,7 +496,7 @@ export function useCodeRunner({
             (isRemoteHubGuestMode
               ? !remoteHubHost
               : !spikeHubState.connected)
-        : !runtimeReady
+        : false
     );
   // The Run button is always labelled "Run"; this explains where it runs, or why it can't.
   const usesHub = isPybricksProject || isSpikeProject;
@@ -456,8 +513,8 @@ export function useCodeRunner({
         ? "Only editors can run code on a hub"
         : usesHub && !hubReady
           ? "Connect a hub to run"
-          : !usesHub && !runtimeReady
-            ? "Python is still loading…"
+          : !usesHub && runtimeStarting
+            ? "Python is starting…"
             : isRemoteHubGuestMode
               ? `Run on ${remoteHubHost?.userName || "the host"}'s hub`
               : isPybricksProject
@@ -467,10 +524,12 @@ export function useCodeRunner({
                   : "Run the current file";
 
   return {
+    prepareRuntime,
     runCode,
     stopCode,
     submitInputLine,
     runDisabled,
     runHint,
+    runQueued,
   };
 }

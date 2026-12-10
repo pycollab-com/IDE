@@ -133,83 +133,6 @@ def test_user_notifications_target_only_current_incarnation_room(
 
 
 @pytest.mark.asyncio
-async def test_stale_messaging_socket_cannot_emit_after_user_id_reuse(
-    db,
-    monkeypatch,
-):
-    original = create_user(db, "socket-original")
-    partner = create_user(db, "socket-partner")
-    reused_id = original.id
-    old_incarnation = original.account_incarnation
-    db.delete(original)
-    db.commit()
-
-    replacement = models.User(
-        id=reused_id,
-        username="socket-replacement",
-        password_hash=auth.get_password_hash("password"),
-        display_name="Socket Replacement",
-    )
-    db.add(replacement)
-    db.flush()
-    user_a_id, user_b_id = sorted((replacement.id, partner.id))
-    conversation = models.Conversation(
-        user_a_id=user_a_id,
-        user_b_id=user_b_id,
-        pair_key=f"{user_a_id}:{user_b_id}",
-        requester_id=replacement.id,
-        status="accepted",
-    )
-    db.add(conversation)
-    db.commit()
-    db.refresh(conversation)
-
-    sid = "stale-message-sid"
-    stale_session = {
-        "user_id": reused_id,
-        "account_incarnation": old_incarnation,
-    }
-    entered_rooms = []
-    emitted = []
-
-    async def enter_room(*args, **kwargs):
-        entered_rooms.append((args, kwargs))
-
-    async def emit(*args, **kwargs):
-        emitted.append((args, kwargs))
-
-    monkeypatch.setattr(database_module, "SessionLocal", TestingSessionLocal)
-    monkeypatch.setattr(realtime_module.sio, "enter_room", enter_room)
-    monkeypatch.setattr(realtime_module.sio, "emit", emit)
-    realtime_module.message_presence.connect(reused_id, sid)
-
-    try:
-        for handler, payload in (
-            (messaging_module.join_conversation, {"conversation_id": conversation.id}),
-            (messaging_module.typing_start, {"conversation_id": conversation.id}),
-            (messaging_module.typing_stop, {"conversation_id": conversation.id}),
-            (messaging_module.presence_heartbeat, None),
-        ):
-            realtime_module.message_sid_info[sid] = dict(stale_session)
-            if payload is None:
-                await handler(sid)
-            else:
-                await handler(sid, payload)
-            assert sid not in realtime_module.message_sid_info
-
-        assert entered_rooms == []
-        assert emitted == []
-        db.expire_all()
-        assert db.get(models.Presence, reused_id) is None
-        presence = realtime_module.message_presence.get(reused_id)
-        assert presence["sids"] == set()
-        assert presence["status"] == "offline"
-    finally:
-        realtime_module.message_sid_info.pop(sid, None)
-        realtime_module.message_presence.state.pop(reused_id, None)
-
-
-@pytest.mark.asyncio
 async def test_stale_messaging_disconnect_does_not_change_replacement_presence(
     db,
     monkeypatch,
@@ -962,7 +885,17 @@ async def test_presence_handlers_coalesce_and_normalize_room_broadcasts(monkeypa
             "block_presence": None,
             "avatar": None,
             "is_admin": False,
-        }
+        },
+        "sid-b": {
+            "user_id": 2,
+            "account_incarnation": "server-only-identity",
+            "name": "Ben",
+            "color": "#654321",
+            "cursor": None,
+            "block_presence": None,
+            "avatar": None,
+            "is_admin": False,
+        },
     }
 
     try:
@@ -984,8 +917,10 @@ async def test_presence_handlers_coalesce_and_normalize_room_broadcasts(monkeypa
         await asyncio.wait_for(coalescer._tasks[project_id], timeout=0.2)
         assert len(emitted) == 1
         event, payload, room = emitted[0]
-        assert event == "presence"
+        assert event == "presence_update"
         assert room == f"project_{project_id}"
+        # Only the entry that changed, not the whole room.
+        assert [entry["sid"] for entry in payload["users"]] == ["sid-a"]
         assert payload["users"][0]["block_presence"]["activeBlockId"] == "block-49"
         assert "ignored" not in payload["users"][0]["block_presence"]
         assert "account_incarnation" not in payload["users"][0]
@@ -1024,6 +959,7 @@ async def test_presence_handlers_coalesce_and_normalize_room_broadcasts(monkeypa
     finally:
         coalescer.cancel(project_id)
         realtime_module.presence.pop(project_id, None)
+        realtime_module.presence_changes.pop(project_id, None)
 
 
 def test_read_marks_do_not_broadcast(client, db, monkeypatch):

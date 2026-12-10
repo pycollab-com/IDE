@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from . import analytics, models, schemas
 from .access import (
+    _disconnect_project_socket_sessions,
     _ensure_project_access,
     _fence_authenticated_user_lifecycle,
     _fence_project_mutation_access,
@@ -43,8 +44,6 @@ from .realtime import (
     _clear_file_state_caches,
     _disconnect_project_realtime_retirement,
     _end_project_realtime_retirement,
-    _project_user_sids,
-    sio,
 )
 
 router = APIRouter()
@@ -115,7 +114,7 @@ def _project_collaborator_payloads(db: Session, project_ids: List[int]) -> Dict[
 
 
 def _project_payload(db: Session, project: models.Project) -> Dict[str, Any]:
-    owner = db.query(models.User).filter(models.User.id == project.owner_id).first()
+    owner = db.get(models.User, project.owner_id)
     tree_payload = _project_tree_payload(db, project.id, include_revs=True)
     return {
         "id": project.id,
@@ -136,7 +135,12 @@ def _project_payload(db: Session, project: models.Project) -> Dict[str, Any]:
     }
 
 
-def _project_permissions(db: Session, project: models.Project, user: Optional[models.User]) -> Dict[str, bool]:
+def _project_permissions(
+    db: Session,
+    project: models.Project,
+    user: Optional[models.User],
+    collaborator_ids: set[int],
+) -> Dict[str, bool]:
     owner_is_banned = _project_owner_is_banned(db, project)
     if user is None:
         return {
@@ -150,15 +154,7 @@ def _project_permissions(db: Session, project: models.Project, user: Optional[mo
         }
 
     is_owner = project.owner_id == user.id
-    is_collaborator = (
-        db.query(models.ProjectCollaborator)
-        .filter(
-            models.ProjectCollaborator.project_id == project.id,
-            models.ProjectCollaborator.user_id == user.id,
-        )
-        .first()
-        is not None
-    )
+    is_collaborator = user.id in collaborator_ids
     can_view = bool(not owner_is_banned and (project.is_public or is_owner or is_collaborator))
     can_edit = bool(not owner_is_banned and (is_owner or is_collaborator))
     can_manage = is_owner
@@ -180,7 +176,8 @@ def _project_payload_for_user(
     user: Optional[models.User],
 ) -> Dict[str, Any]:
     payload = _project_payload(db, project)
-    payload["permissions"] = _project_permissions(db, project, user)
+    collaborator_ids = {entry["user_id"] for entry in payload["collaborators"]}
+    payload["permissions"] = _project_permissions(db, project, user, collaborator_ids)
     return payload
 
 
@@ -761,8 +758,10 @@ async def remove_project_collaborator(
         db, "collaborator_removed", user_id=current_user.id, project_id=project.id, props={"left": user_id == current_user.id}
     )
     db.commit()
-    for sid in _project_user_sids(project.id, user_id):
-        await sio.disconnect(sid)
+    await _disconnect_project_socket_sessions(
+        [project.id],
+        lambda session: session.get("user_id") == user_id,
+    )
     db.refresh(project)
     return _project_payload_for_user(db, project, current_user)
 
@@ -816,7 +815,7 @@ def access_via_token(
 
 
 @router.patch("/projects/{project_id}/visibility", response_model=schemas.ProjectOut)
-def toggle_project_visibility(project_id: int, current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def toggle_project_visibility(project_id: int, current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     current_user, project = _fence_project_mutation_access(
         db,
         project_id,
@@ -834,5 +833,11 @@ def toggle_project_visibility(project_id: int, current_user: models.User = Depen
         props={"public": project.is_public, "by": "owner" if project.owner_id == current_user.id else "admin"},
     )
     db.commit()
+    if not project.is_public:
+        # Viewers were only allowed in because the project was public.
+        await _disconnect_project_socket_sessions(
+            [project.id],
+            lambda session: not session.get("can_edit"),
+        )
     db.refresh(project)
     return _project_payload_for_user(db, project, current_user)

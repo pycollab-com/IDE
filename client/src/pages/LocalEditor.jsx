@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import CodeMirror from "@uiw/react-codemirror";
+import { dracula } from "@uiw/codemirror-theme-dracula";
 import { python } from "@codemirror/lang-python";
 import {
   FiCheck,
@@ -87,7 +88,7 @@ function isDevicePickerCancellationError(error) {
   );
 }
 
-export default function LocalEditorPage({ editorTheme }) {
+export default function LocalEditorPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const [project, setProject] = useState(null);
@@ -1148,7 +1149,7 @@ export default function LocalEditorPage({ editorTheme }) {
                   height="100%"
                   value={currentFile.content || ""}
                   extensions={pythonExtensions}
-                  theme={editorTheme}
+                  theme={dracula}
                   onChange={handleEditorChange}
                   basicSetup={{ lineNumbers: true, foldGutter: true, highlightActiveLine: true, autocompletion: false }}
                 />

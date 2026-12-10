@@ -6,12 +6,13 @@ EVENT_NAMES; client-sent events must also match CLIENT_EVENT_PROPS. The admin
 reports in analytics_report.py read only what this module records.
 """
 
+import asyncio
 import datetime as dt
 import json
 import logging
 import re
 import time
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -193,8 +194,24 @@ def record_event(
     )
 
 
+def _write_off_loop(write: Callable[[], None]) -> None:
+    """Run one of the self-contained writes below. Socket handlers and the
+    presence reaper call these hooks on the event loop, where a commit would
+    stall every connection, so there the write goes to a worker thread."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        write()
+    else:
+        loop.run_in_executor(None, write)
+
+
 def record_event_now(name: str, **kwargs) -> None:
     """Record outside a request transaction (sockets, background tasks). Never raises."""
+    _write_off_loop(lambda: _commit_event(name, kwargs))
+
+
+def _commit_event(name: str, kwargs: Dict[str, Any]) -> None:
     db = database.SessionLocal()
     try:
         record_event(db, name, **kwargs)
@@ -428,15 +445,19 @@ def note_activity(user_id: int, ctx: Mapping[str, Any], now: Optional[dt.datetim
     day = now.replace(hour=0, minute=0, second=0, microsecond=0)
     if _activity_marks.get(user_id) == (day, now.hour):
         return
+    _write_off_loop(lambda: _store_activity(user_id, ctx, day, now.hour))
+
+
+def _store_activity(user_id: int, ctx: Mapping[str, Any], day: dt.datetime, hour: int) -> None:
     db = database.SessionLocal()
     try:
-        exists = db.get(models.UserActivity, (user_id, day, now.hour))
+        exists = db.get(models.UserActivity, (user_id, day, hour))
         if exists is None:
             db.add(
                 models.UserActivity(
                     user_id=user_id,
                     day=day,
-                    hour=now.hour,
+                    hour=hour,
                     country=ctx.get("country"),
                     platform=ctx.get("platform"),
                     device=ctx.get("device"),
@@ -445,10 +466,10 @@ def note_activity(user_id: int, ctx: Mapping[str, Any], now: Optional[dt.datetim
                 )
             )
             db.commit()
-        _activity_marks[user_id] = (day, now.hour)
+        _activity_marks[user_id] = (day, hour)
     except IntegrityError:
         db.rollback()
-        _activity_marks[user_id] = (day, now.hour)
+        _activity_marks[user_id] = (day, hour)
     except Exception:
         db.rollback()
         logger.exception("Failed to record activity for user %s", user_id)
@@ -543,6 +564,10 @@ def record_concurrency(online_users: int, editing_users: int, open_projects: int
     best = tuple(max(a, b) for a, b in zip(_today_peak["values"], current))
     if best == _today_peak["values"]:
         return
+    _write_off_loop(lambda: _store_peak(day, best))
+
+
+def _store_peak(day: dt.datetime, best: Tuple[int, int, int]) -> None:
     db = database.SessionLocal()
     try:
         row = db.get(models.AnalyticsDailyPeak, day) or models.AnalyticsDailyPeak(day=day)

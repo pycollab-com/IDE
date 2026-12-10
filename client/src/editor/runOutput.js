@@ -30,7 +30,9 @@ export const formatRunClockTime = (timestamp) =>
   });
 
 export const inferPendingPrompt = (text) => {
-  const normalized = text.replace(/\r/g, "");
+  // A prompt is the unterminated last line, so only the tail matters; longer
+  // than this and it's over MAX_PROMPT_LENGTH anyway.
+  const normalized = text.slice(-4 * MAX_PROMPT_LENGTH).replace(/\r/g, "");
   if (normalized.endsWith("\n")) {
     return null;
   }

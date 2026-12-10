@@ -37,7 +37,7 @@ export default function TerminalPanel({
     ? hubStatusLabel({ hubState: roboticsHubState, remoteHubHost, isRemoteHubGuestMode, remoteHubTakenByOther })
     : runtimeReady
       ? "Python ready"
-      : "Loading Python…";
+      : "Python starts on Run";
   const stdinPlaceholder = isRemoteHubGuestMode
     ? "Only the hub's host can type input"
     : awaitingInput && inputPrompt

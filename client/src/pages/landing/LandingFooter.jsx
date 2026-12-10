@@ -1,6 +1,7 @@
+import { useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { FaGithub, FaInstagram, FaLinkedin } from "react-icons/fa6";
-import { track } from "../../analytics";
+import { trackOutboundClicks } from "./behaviour";
 import "./LandingFooter.css";
 
 const SOCIAL = [
@@ -11,8 +12,12 @@ const SOCIAL = [
 
 // Shared footer. It inherits the page's text colour from the className passed in.
 export default function LandingFooter({ className = "" }) {
+  const footerRef = useRef(null);
+
+  useEffect(() => trackOutboundClicks(footerRef.current), []);
+
   return (
-    <footer className={`lf ${className}`.trim()}>
+    <footer ref={footerRef} className={`lf ${className}`.trim()}>
       <div className="lf-top">
         <nav className="lf-social" aria-label="PyCollab elsewhere">
           {SOCIAL.map(({ name, href, Icon }) => (
@@ -23,7 +28,7 @@ export default function LandingFooter({ className = "" }) {
               rel="noreferrer"
               aria-label={name}
               title={name}
-              onClick={() => track("outbound_click", { target: name.toLowerCase() })}
+              data-outbound={name.toLowerCase()}
             >
               <Icon aria-hidden="true" />
             </a>

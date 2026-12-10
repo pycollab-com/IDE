@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from . import analytics, analytics_report, models, schemas
 from .access import (
+    _disconnect_project_socket_sessions,
     _disconnect_user_socket_sessions,
     _fence_admin_user_mutation,
     _fence_authenticated_user_lifecycle,
@@ -63,6 +64,15 @@ def _set_user_banned_state(db: Session, user: models.User, *, is_banned: bool) -
         )
     db.flush()
     return user
+
+
+async def _disconnect_banned_owner_projects(db: Session, owner_id: int) -> None:
+    """A banned owner's projects close to everyone."""
+    project_ids = [
+        project_id
+        for (project_id,) in db.query(models.Project.id).filter(models.Project.owner_id == owner_id)
+    ]
+    await _disconnect_project_socket_sessions(project_ids, lambda session: True)
 
 
 def _record_admin_action(
@@ -237,6 +247,8 @@ async def admin_update_user(user_id: int, user_in: schemas.AdminUserUpdate, curr
             user.id,
             user.account_incarnation,
         )
+    if user_in.is_banned:
+        await _disconnect_banned_owner_projects(db, user.id)
     return user
 
 
@@ -265,6 +277,7 @@ async def admin_ban_user(
         user.id,
         user.account_incarnation,
     )
+    await _disconnect_banned_owner_projects(db, user.id)
     return user
 
 

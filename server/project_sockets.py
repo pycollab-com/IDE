@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import uuid
@@ -18,6 +19,7 @@ from .access import (
     _socket_session_active_user,
 )
 from .blocks import (
+    _block_workspace_hash,
     _drain_project_block_operation_publications,
     _ensure_block_state,
     _project_block_document_payload,
@@ -36,6 +38,7 @@ from .realtime import (
     _retiring_project_ids,
     _sid_info,
     presence,
+    presence_changes,
     project_presence_broadcaster,
     sio,
     voice_rooms,
@@ -159,22 +162,34 @@ def _normalize_block_presence(value: Any) -> tuple[bool, Optional[Dict[str, Any]
     return True, normalized
 
 
+def _public_presence_entry(sid: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+    return {**{key: value for key, value in entry.items() if key != "account_incarnation"}, "sid": sid}
+
+
 async def _broadcast_presence(project_id: int):
-    users = []
-    for sid, entry in presence.get(project_id, {}).items():
-        public_entry = {
-            key: value
-            for key, value in entry.items()
-            if key != "account_incarnation"
-        }
-        users.append({**public_entry, "sid": sid})
+    """The whole list, for joins and leaves."""
+    users = [_public_presence_entry(sid, entry) for sid, entry in presence.get(project_id, {}).items()]
     await sio.emit("presence", {"projectId": project_id, "users": users}, room=f"project_{project_id}")
 
 
-def _schedule_presence_broadcast(project_id: int) -> None:
+async def _broadcast_presence_changes(project_id: int):
+    """Only the entries that moved since the last flush: cursor and block
+    presence change many times a second, and the list grows with the room."""
+    entries = presence.get(project_id, {})
+    users = [
+        _public_presence_entry(sid, entries[sid])
+        for sid in sorted(presence_changes.pop(project_id, set()))
+        if sid in entries
+    ]
+    if users:
+        await sio.emit("presence_update", {"projectId": project_id, "users": users}, room=f"project_{project_id}")
+
+
+def _schedule_presence_broadcast(project_id: int, sid: str) -> None:
+    presence_changes.setdefault(project_id, set()).add(sid)
     project_presence_broadcaster.schedule(
         project_id,
-        lambda: _broadcast_presence(project_id),
+        lambda: _broadcast_presence_changes(project_id),
     )
 
 
@@ -184,13 +199,12 @@ def _voice_participants_payload(project_id: int) -> List[Dict[str, Any]]:
     return participants
 
 
-async def _prepare_project_socket_state(
+def _load_project_socket_rows(
     sid: str,
     project_id: int,
     session: Dict[str, Any],
-) -> Optional[Dict[str, Any]]:
-    if project_id in _retiring_project_ids:
-        return None
+) -> Optional[tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[int]]]:
+    """Authorize the connection and load what its first project_state needs."""
     db = database.SessionLocal()
     try:
         if _sid_info.get(sid) is not session:
@@ -295,13 +309,72 @@ async def _prepare_project_socket_state(
                 .all()
             )
         ] if _project_supports_blocks(project) else []
-        payload_voice = _voice_participants_payload(project_id)
         db.commit()
+        return file_rows, payload_folders, payload_tasks, block_document_ids
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
+
+
+def _load_block_document_payload(project_id: int, document_id: int) -> tuple[bool, Optional[Dict[str, Any]]]:
+    """(loaded, payload): payload is None for a document deleted meanwhile;
+    loaded is False when its collaboration state can't be rebuilt."""
+    previous_state = _block_states.get(document_id)
+    db = database.SessionLocal()
+
+    def restore_previous_state() -> None:
+        # Repairs were only flushed, so a cache rebuilt from them must go too.
+        if _block_states.get(document_id) is not previous_state:
+            _block_states.pop(document_id, None)
+            if previous_state is not None:
+                _block_states[document_id] = previous_state
+
+    try:
+        document = (
+            db.query(models.ProjectBlockDocument)
+            .filter(
+                models.ProjectBlockDocument.id == document_id,
+                models.ProjectBlockDocument.project_id == project_id,
+            )
+            .first()
+        )
+        if document is None:
+            db.commit()
+            return True, None
+        if _block_workspace_hash(document.workspace_json or "{}") != document.workspace_hash:
+            # The stored workspace changed behind the collaboration state's
+            # back: rebuild (and repair) it rather than trust the cache.
+            _block_states.pop(document_id, None)
+        # Otherwise the cached state is reused while it matches the stored document.
+        if _ensure_block_state(db, project_id, document_id, commit_repairs=False) is None:
+            db.rollback()
+            restore_previous_state()
+            return False, None
+        payload = _project_block_document_payload(document, include_rev=True)
+        db.commit()
+        return True, payload
+    except Exception:
+        db.rollback()
+        restore_previous_state()
+        raise
+    finally:
+        db.close()
+
+
+async def _prepare_project_socket_state(
+    sid: str,
+    project_id: int,
+    session: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    if project_id in _retiring_project_ids:
+        return None
+    # Database work runs in threads, so a reconnect wave can't stall the event loop.
+    rows = await asyncio.to_thread(_load_project_socket_rows, sid, project_id, session)
+    if rows is None:
+        return None
+    file_rows, payload_folders, payload_tasks, block_document_ids = rows
 
     payload_files = []
     for file_row in file_rows:
@@ -321,73 +394,15 @@ async def _prepare_project_socket_state(
 
     payload_block_documents = []
     for document_id in block_document_ids:
-        document_payload = None
         async with _block_locks.hold(document_id):
             if _sid_info.get(sid) is not session:
                 return None
-            previous_state = _block_states.get(document_id)
-            reloaded_state = False
-            repair_db = database.SessionLocal()
-            try:
-                if not _fence_socket_session_lifecycle(repair_db, session):
-                    return None
-                current_user = _socket_session_active_user(repair_db, session)
-                if current_user is None:
-                    return None
-                try:
-                    project = _ensure_project_access(
-                        repair_db,
-                        project_id,
-                        current_user,
-                        require_write=False,
-                    )
-                except HTTPException:
-                    return None
-                if not _project_supports_blocks(project):
-                    repair_db.commit()
-                    continue
-
-                document = (
-                    repair_db.query(models.ProjectBlockDocument)
-                    .filter(
-                        models.ProjectBlockDocument.id == document_id,
-                        models.ProjectBlockDocument.project_id == project_id,
-                    )
-                    .first()
-                )
-                if document is None:
-                    repair_db.commit()
-                    continue
-                _block_states.pop(document_id, None)
-                reloaded_state = True
-                state = _ensure_block_state(
-                    repair_db,
-                    project_id,
-                    document_id,
-                    commit_repairs=False,
-                )
-                if state is None:
-                    repair_db.rollback()
-                    _block_states.pop(document_id, None)
-                    if previous_state is not None:
-                        _block_states[document_id] = previous_state
-                    return None
-                document_payload = _project_block_document_payload(
-                    document,
-                    include_rev=True,
-                )
-                repair_db.commit()
-            except Exception:
-                repair_db.rollback()
-                if reloaded_state:
-                    _block_states.pop(document_id, None)
-                    if previous_state is not None:
-                        _block_states[document_id] = previous_state
-                raise
-            finally:
-                repair_db.close()
-
-        if _sid_info.get(sid) is not session:
+            loaded, document_payload = await asyncio.to_thread(
+                _load_block_document_payload,
+                project_id,
+                document_id,
+            )
+        if not loaded or _sid_info.get(sid) is not session:
             return None
         if document_payload is not None:
             payload_block_documents.append(document_payload)
@@ -398,7 +413,7 @@ async def _prepare_project_socket_state(
         "folders": payload_folders,
         "blockDocuments": payload_block_documents,
         "tasks": payload_tasks,
-        "voiceParticipants": payload_voice,
+        "voiceParticipants": _voice_participants_payload(project_id),
         "remoteHubSession": _remote_hub_public_payload(project_id),
         "remoteHubPendingRequests": _remote_hub_pending_payload(project_id, sid),
     }
@@ -431,6 +446,7 @@ async def _discard_project_socket_acceptance(
         if not project_users:
             presence.pop(project_id, None)
             project_presence_broadcaster.cancel(project_id)
+            presence_changes.pop(project_id, None)
 
     if room_entered and (owns_session or current_session is None):
         try:
@@ -577,25 +593,26 @@ async def disconnect(sid):
         if not project_users:
             presence.pop(project_id, None)
             project_presence_broadcaster.cancel(project_id)
+            presence_changes.pop(project_id, None)
             analytics.room_emptied(project_id)
         await _broadcast_presence(project_id)
 
-    for pid, remote_session in list(_remote_hub_sessions.items()):
+    # A socket only hosts or asks to join its own project's hub.
+    remote_session = _remote_hub_sessions.get(project_id)
+    if remote_session is not None:
         if remote_session.host_sid == sid:
-            _remote_hub_sessions.pop(pid, None)
-            await _broadcast_remote_hub_state(pid)
-            continue
-
-        pending_identities = [
-            identity
-            for identity, request in remote_session.pending.items()
-            if request.sid == sid
-        ]
-        if not pending_identities:
-            continue
-        for identity in pending_identities:
-            remote_session.pending.pop(identity, None)
-        await _broadcast_remote_hub_state(pid)
+            _remote_hub_sessions.pop(project_id, None)
+            await _broadcast_remote_hub_state(project_id)
+        else:
+            pending_identities = [
+                identity
+                for identity, request in remote_session.pending.items()
+                if request.sid == sid
+            ]
+            for identity in pending_identities:
+                remote_session.pending.pop(identity, None)
+            if pending_identities:
+                await _broadcast_remote_hub_state(project_id)
 
     voice_project_id = session.get("project_id") if session else None
     if voice_project_id is not None:
@@ -632,7 +649,7 @@ async def cursor(sid, data):
     valid_cursor, cursor_pos = _normalize_cursor_presence(data.get("cursor"))
     if valid_cursor and pid in presence and sid in presence[pid]:
         presence[pid][sid]["cursor"] = cursor_pos
-        _schedule_presence_broadcast(pid)
+        _schedule_presence_broadcast(pid, sid)
 
 
 @sio.event
@@ -650,7 +667,7 @@ async def blocks_presence(sid, data):
     valid_presence, block_presence = _normalize_block_presence(data.get("presence"))
     if valid_presence and pid in presence and sid in presence[pid]:
         presence[pid][sid]["block_presence"] = block_presence
-        _schedule_presence_broadcast(pid)
+        _schedule_presence_broadcast(pid, sid)
 
 
 @sio.event

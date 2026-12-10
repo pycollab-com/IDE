@@ -67,7 +67,7 @@ export default function EditorTopBar({
     disconnectPybricksHub,
     disconnectSpikeHub,
   } = robotics;
-  const { runCode, stopCode, runDisabled, runHint } = codeRunner;
+  const { prepareRuntime, runCode, stopCode, runDisabled, runHint, runQueued } = codeRunner;
   const hubLabel = hubStatusLabel({
     hubState: roboticsHubState,
     remoteHubHost,
@@ -302,10 +302,12 @@ export default function EditorTopBar({
               <button
                 className="btn editor-run-btn"
                 disabled={runDisabled}
+                onPointerEnter={prepareRuntime}
+                onFocus={prepareRuntime}
                 onClick={runCode}
                 title={runDisabled ? runHint : `${runHint} (${RUN_SHORTCUT_LABEL})`}
               >
-                <FiPlay fill="currentColor" /> Run
+                {runQueued ? <span className="spinner editor-run-spinner" aria-hidden="true" /> : <FiPlay fill="currentColor" />} Run
               </button>
             )}
           </>
